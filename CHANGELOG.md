@@ -4,6 +4,10 @@
 
 ### New features
 
+* Added a new automatic allocation backend that submits Slurm allocations through a
+  [FirecREST](https://eth-cscs.github.io/firecrest-v2/) API (`hq alloc add firecrest`).
+  Unlike the PBS/Slurm backends, it does not require the server to run on the target
+  cluster.
 * Python API `crash_limit` now accepts `"unlimited"` and `"never-restart"` (and `0` is rejected)
 * `hq server start --auto-forget=<duration>` makes the server automatically forget completed jobs
   that finished more than the given duration ago (e.g. `--auto-forget=7d`)
@@ -19,6 +23,7 @@
   instead of building the bundled copy
 * `hq alloc add --worker-launch-cmd <cmd>` allows to replace the command (`srun`/`pbsdsh`) used to
   start workers on the nodes of an allocation.
+
 
 ### Fixes
 
