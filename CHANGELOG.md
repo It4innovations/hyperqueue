@@ -18,7 +18,7 @@
     * New journal events: `worker-drained` (contains `stop-when-idle`) and `worker-undrained`.
     * A worker stopped by `--stop-when-idle` ends with the new reason `Drained` (shown as `DRAINED` in
       `hq worker list`).
-* When MILP scheduling fails because of time limit, there is new greedy fallback.
+* When MILP scheduling fails because of time limit, there is a new greedy fallback.
 * New Cargo feature `highs-system` links HyperQueue to a HiGHS library installed on the system
   instead of building the bundled copy
 * `hq alloc add --worker-launch-cmd <cmd>` allows to replace the command (`srun`/`pbsdsh`) used to
@@ -43,6 +43,11 @@
 * Single quotes in `--worker-start-cmd`, `--worker-stop-cmd` or `--worker-wrap-cmd` no longer break the submit script
   of multi-node PBS allocations.
 * Fixed the server silently stopping writing the journal when a client disconnected during journal replay.
+* When a server is restored from a journal and one of its allocation queues cannot be
+  recreated (for example because its backend is unavailable in the current build or its
+  configuration is no longer valid), the queue is now skipped with an error in the log
+  instead of silently aborting the rest of the state restoration.
+
 
 ## v0.27.0
 
