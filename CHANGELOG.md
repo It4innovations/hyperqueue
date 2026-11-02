@@ -23,6 +23,8 @@
   instead of building the bundled copy
 * `hq alloc add --worker-launch-cmd <cmd>` allows to replace the command (`srun`/`pbsdsh`) used to
   start workers on the nodes of an allocation.
+* The Slurm automatic allocation backend now recognizes more Slurm job states
+  (`NODE_FAIL`, `OUT_OF_MEMORY`, `PREEMPTED`, `BOOT_FAIL`, `DEADLINE`, `REQUEUED`, `SUSPENDED`).
 
 
 ### Fixes
@@ -80,6 +82,7 @@
 * Fixed wrong resource amounts in this computation for tasks with resource variants on workers
   that lack some resource
 * Fixed constraining gap that could lead to priority inversion
+
 
 ## v0.26.2
 
