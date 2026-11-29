@@ -10,6 +10,7 @@ use crate::server::autoalloc::state::{AllocationId, AllocationWorkdir};
 use crate::server::autoalloc::{Allocation, AutoAllocResult, QueueId};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
 use tako::Map;
@@ -83,6 +84,14 @@ pub enum FirecrestAuth {
         /// Name of an environment variable (in the environment of the **server**) that
         /// holds the OAuth2 client secret
         client_secret_env: String,
+    },
+    /// A JWT access token that the user obtained by other means (e.g. a personal token
+    /// from a web portal) and keeps up to date in a file
+    AccessTokenFile {
+        /// Absolute path to the file with the token, on the machine where the **server**
+        /// runs. The file is read again whenever a token is needed, so that the user can
+        /// replace an expiring token without touching the queue.
+        path: PathBuf,
     },
 }
 

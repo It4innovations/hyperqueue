@@ -1,6 +1,8 @@
+import base64
 import json
 import os
 import threading
+import time
 from typing import List, Optional
 
 import pytest
@@ -42,16 +44,18 @@ def firecrest_queue_args(
     time_limit: str = DEFAULT_TIME_LIMIT,
     additional_args: Optional[str] = None,
     remote_server_dir: Optional[str] = REMOTE_SERVER_DIR,
+    access_token_file: Optional[str] = None,
 ) -> List[str]:
+    if access_token_file is None:
+        auth_args = ["--token-url", mock.token_url, "--client-id", "test-client"]
+    else:
+        auth_args = ["--access-token-file", access_token_file]
     args = [
         "--api-url",
         mock.api_url,
         "--system",
         "daint",
-        "--token-url",
-        mock.token_url,
-        "--client-id",
-        "test-client",
+        *auth_args,
         "--remote-hq-path",
         REMOTE_HQ_PATH,
         "--remote-workdir",
@@ -75,6 +79,8 @@ def add_queue(
     additional_args: Optional[str] = None,
     expect_fail: Optional[str] = None,
     remote_server_dir: Optional[str] = REMOTE_SERVER_DIR,
+    access_token_file: Optional[str] = None,
+    cwd: Optional[str] = None,
 ) -> str:
     args = ["alloc", "add", "firecrest"]
     if not dry_run:
@@ -84,8 +90,9 @@ def add_queue(
         time_limit=time_limit,
         additional_args=additional_args,
         remote_server_dir=remote_server_dir,
+        access_token_file=access_token_file,
     )
-    return hq_env.command(args, expect_fail=expect_fail)
+    return hq_env.command(args, expect_fail=expect_fail, cwd=cwd)
 
 
 def test_firecrest_submit_script(hq_env: HqEnv):
@@ -633,3 +640,208 @@ def test_firecrest_dry_run_without_server_dir(hq_env: HqEnv):
         assert mock.counter("GET /filesystem/ops/stat") == 1
         assert mock.counter("POST /filesystem/ops/upload") == 0
         assert mock.deleted_jobs == ["1"]
+
+
+def make_jwt(name: str, expires_in: Optional[float] = 3600) -> str:
+    """
+    Creates an (unsigned) JWT. HyperQueue only reads its expiration, the API verifies it.
+    """
+
+    def encode(value: dict) -> str:
+        return base64.urlsafe_b64encode(json.dumps(value).encode()).decode().rstrip("=")
+
+    claims = {"sub": name}
+    if expires_in is not None:
+        claims["exp"] = int(time.time() + expires_in)
+    return f"{encode({'alg': 'RS256', 'typ': 'JWT'})}.{encode(claims)}.signature"
+
+
+def write_token(path, token: str):
+    with open(path, "w") as file:
+        file.write(f"{token}\n")
+    os.chmod(path, 0o600)
+
+
+def test_firecrest_access_token_file(hq_env: HqEnv, tmp_path):
+    token_file = tmp_path / "token"
+    token = make_jwt("user")
+    write_token(token_file, token)
+    with MockFirecrest() as mock:
+        mock.user_tokens.add(token)
+        start_server(hq_env, secret=None)
+        prepare_tasks(hq_env)
+
+        add_queue(hq_env, mock, access_token_file=str(token_file))
+        wait_until(lambda: len(mock.submitted) > 0)
+
+        # The token endpoint is not used at all
+        assert mock.token_counter == 0
+        assert set(mock.bearer_tokens) == {token}
+
+
+def test_firecrest_access_token_file_is_reread(hq_env: HqEnv, tmp_path):
+    token_file = tmp_path / "token"
+    old_token = make_jwt("old")
+    write_token(token_file, old_token)
+    with MockFirecrest() as mock:
+        mock.user_tokens.add(old_token)
+        start_server(hq_env)
+        prepare_tasks(hq_env)
+        add_queue(hq_env, mock, access_token_file=str(token_file))
+        wait_until(lambda: len(mock.submitted) > 0)
+
+        new_token = make_jwt("new")
+        mock.user_tokens = {new_token}
+        write_token(token_file, new_token)
+        wait_until(lambda: mock.bearer_tokens[-1] == new_token)
+
+
+def test_firecrest_access_token_file_relative_path(hq_env: HqEnv, tmp_path):
+    token = make_jwt("user")
+    write_token(tmp_path / "token", token)
+    with MockFirecrest() as mock:
+        mock.user_tokens.add(token)
+        start_server(hq_env)
+        prepare_tasks(hq_env)
+
+        # The path is resolved by the client, the server runs in another directory
+        add_queue(hq_env, mock, access_token_file="token", cwd=str(tmp_path))
+        wait_until(lambda: len(mock.submitted) > 0)
+
+
+def test_firecrest_access_token_file_without_expiration(hq_env: HqEnv, tmp_path):
+    token_file = tmp_path / "token"
+    write_token(token_file, "opaque-token")
+    with MockFirecrest() as mock:
+        mock.user_tokens.add("opaque-token")
+        start_server(hq_env)
+        prepare_tasks(hq_env)
+        add_queue(hq_env, mock, access_token_file=str(token_file))
+        wait_until(lambda: len(mock.submitted) > 0)
+
+
+def test_firecrest_access_token_file_missing(hq_env: HqEnv, tmp_path):
+    with MockFirecrest() as mock:
+        start_server(hq_env)
+        add_queue(
+            hq_env,
+            mock,
+            access_token_file=str(tmp_path / "missing"),
+            expect_fail="Cannot read the FirecREST access token file",
+        )
+        table = hq_env.command(["alloc", "list"], as_table=True)
+        assert len(table) == 0
+
+
+def test_firecrest_access_token_file_expired(hq_env: HqEnv, tmp_path):
+    token_file = tmp_path / "token"
+    write_token(token_file, make_jwt("user", expires_in=-60))
+    with MockFirecrest() as mock:
+        start_server(hq_env)
+        add_queue(
+            hq_env,
+            mock,
+            access_token_file=str(token_file),
+            expect_fail="expired at",
+        )
+        assert mock.bearer_tokens == []
+
+
+def test_firecrest_access_token_rejected_is_not_retried(hq_env: HqEnv, tmp_path):
+    token_file = tmp_path / "token"
+    write_token(token_file, make_jwt("revoked"))
+    with MockFirecrest() as mock:
+        start_server(hq_env)
+        hq_env.command(
+            ["alloc", "dry-run", "firecrest"] + firecrest_queue_args(mock, access_token_file=str(token_file)),
+            expect_fail="HTTP status 401",
+        )
+        # The token in the file did not change, so the request is not sent again
+        assert mock.counter("POST /compute/jobs") == 1
+
+
+def test_firecrest_access_token_file_not_persisted(hq_env: HqEnv, tmp_path):
+    token_file = tmp_path / "token"
+    token = make_jwt("user")
+    write_token(token_file, token)
+    journal_path = os.path.join(tmp_path, "journal")
+    with MockFirecrest() as mock:
+        mock.user_tokens.add(token)
+        start_server(hq_env, args=["--journal", journal_path])
+        add_queue(hq_env, mock, access_token_file=str(token_file))
+        hq_env.stop_server()
+
+    with open(journal_path, "rb") as journal:
+        content = journal.read()
+    assert token.encode() not in content
+    assert str(token_file).encode() in content
+
+
+def test_firecrest_journal_restore_missing_token_file(hq_env: HqEnv, tmp_path):
+    token_file = tmp_path / "token"
+    token = make_jwt("user")
+    write_token(token_file, token)
+    journal_path = os.path.join(tmp_path, "journal")
+    with MockFirecrest() as mock:
+        mock.user_tokens.add(token)
+        start_server(hq_env, args=["--journal", journal_path])
+        add_queue(hq_env, mock, access_token_file=str(token_file))
+        hq_env.stop_server()
+
+        # Unlike a missing client secret, a missing token can be fixed later by the
+        # user, so the queue is restored
+        os.remove(token_file)
+        start_server(hq_env, args=["--journal", journal_path])
+        table = hq_env.command(["alloc", "list"], as_table=True)
+        assert len(table) == 1
+
+
+@pytest.mark.parametrize(
+    "auth_args,error",
+    [
+        (["--access-token-file", "token", "--client-id", "x"], "cannot be used with"),
+        (["--access-token-file", "token", "--client-secret-env", "X"], "cannot be used with"),
+        (["--client-id", "x"], "--token-url <TOKEN_URL>"),
+        ([], "<--client-id <CLIENT_ID>|--access-token-file <ACCESS_TOKEN_FILE>>"),
+    ],
+)
+def test_firecrest_auth_options(hq_env: HqEnv, auth_args: List[str], error: str):
+    start_server(hq_env)
+    hq_env.command(
+        [
+            "alloc",
+            "add",
+            "firecrest",
+            "--api-url",
+            "http://localhost",
+            "--system",
+            "daint",
+            "--remote-hq-path",
+            REMOTE_HQ_PATH,
+            "--remote-workdir",
+            REMOTE_WORKDIR,
+            "--time-limit",
+            "1h",
+            *auth_args,
+        ],
+        expect_fail=error,
+    )
+
+
+def test_firecrest_access_token_file_permissions_warning(hq_env: HqEnv, tmp_path):
+    token_file = tmp_path / "token"
+    token = make_jwt("user")
+    write_token(token_file, token)
+    os.chmod(token_file, 0o644)
+    with MockFirecrest() as mock:
+        mock.user_tokens.add(token)
+        start_server(hq_env)
+        add_queue(hq_env, mock, access_token_file=str(token_file))
+
+        def server_log() -> str:
+            with open(hq_env.work_path / "server.out") as file:
+                return file.read()
+
+        # Logged once per token, not for every request
+        wait_until(lambda: "is accessible by other users" in server_log())
+        assert server_log().count("Using a new FirecREST access token") == 1
