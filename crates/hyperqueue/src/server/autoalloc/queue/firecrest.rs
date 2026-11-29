@@ -37,8 +37,8 @@ use crate::server::autoalloc::queue::slurm::{
     SlurmJobState, build_slurm_submit_script, parse_slurm_job_state,
 };
 use crate::server::autoalloc::queue::{
-    AllocationExternalStatus, AllocationStatusMap, AllocationSubmissionResult, QueueHandler,
-    SubmitMode,
+    AllocationExternalStatus, AllocationStatusMap, AllocationSubmissionResult,
+    CredentialsUnavailable, QueueHandler, SubmitMode,
 };
 use crate::server::autoalloc::{
     Allocation, AutoAllocResult, FirecrestAuth, FirecrestQueueParams, QueueId, QueueInfo,
@@ -116,11 +116,14 @@ client secret is not set in the environment of the server"
 }
 
 /// Reads the access token from the file, and logs when the user has replaced it.
+/// The user can fix all errors by writing a valid token into the file, so they are
+/// reported as [`CredentialsUnavailable`].
 fn read_new_token_file(
     path: &Path,
     last_token: &RefCell<Option<String>>,
 ) -> AutoAllocResult<String> {
-    let token = read_token_file(path)?;
+    let token =
+        read_token_file(path).map_err(|error| CredentialsUnavailable(format!("{error:#}")))?;
     let mut last_token = last_token.borrow_mut();
     if last_token.as_deref() != Some(token.as_str()) {
         log::info!("Using a new FirecREST access token from {path:?}");
@@ -426,8 +429,16 @@ check `--client-id` and the client secret in the environment variable `{}` of th
         self.invalidate_token(&token).await;
         let fresh = self.bearer_token().await?;
         // A token provided by the user stays the same until the user replaces it
-        if fresh == token {
-            return Ok(response);
+        if let TokenSource::AccessTokenFile { path, .. } = self.token_source.as_ref()
+            && fresh == token
+        {
+            let body = response.text().await.unwrap_or_default();
+            return Err(CredentialsUnavailable(format!(
+                "FirecREST rejected the access token from {path:?} (HTTP status 401: {}); \
+replace it with a new one",
+                body.trim()
+            ))
+            .into());
         }
         log::debug!("FirecREST rejected the auth token, retrying with a fresh one");
         build(fresh)
@@ -952,6 +963,9 @@ impl QueueHandler for FirecrestHandler {
         let remote_server_dir = self.remote_server_dir.clone();
 
         Box::pin(async move {
+            // Do not create an allocation directory if the credentials are not available
+            ctx.bearer_token().await?;
+
             let remote_server_dir = match (mode, &ctx.config.remote_server_dir) {
                 // A dry run does not have access to the server directory, so it does not
                 // upload anything. It only checks that the upload location can be found;

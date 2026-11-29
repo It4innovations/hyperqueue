@@ -9,7 +9,9 @@ use crate::server::autoalloc::config::{
 };
 use crate::server::autoalloc::queue::pbs::PbsHandler;
 use crate::server::autoalloc::queue::slurm::SlurmHandler;
-use crate::server::autoalloc::queue::{AllocationExternalStatus, QueueHandler, SubmitMode};
+use crate::server::autoalloc::queue::{
+    AllocationExternalStatus, QueueHandler, SubmitMode, is_credentials_unavailable,
+};
 use crate::server::autoalloc::service::{AutoAllocMessage, LostWorkerDetails, PreparedHandler};
 use crate::server::autoalloc::state::{
     AllocationQueue, AllocationQueueState, AllocationState, AutoAllocState, RateLimiter,
@@ -665,23 +667,65 @@ async fn queue_try_submit(
                         autoalloc.add_allocation(allocation, queue_id);
                         let queue = get_or_return!(autoalloc.get_queue_mut(queue_id));
                         queue.limiter_mut().on_submission_success();
+                        on_credentials_available(queue, queue_id);
                     }
                     Err(err) => {
-                        log::error!("Failed to submit allocation into queue {queue_id}: {err:?}");
                         autoalloc.add_inactive_directory(working_dir);
                         let queue = get_or_return!(autoalloc.get_queue_mut(queue_id));
-                        queue.limiter_mut().on_submission_fail();
+                        if !on_credentials_error(queue, queue_id, &err) {
+                            log::error!(
+                                "Failed to submit allocation into queue {queue_id}: {err:?}"
+                            );
+                            queue.limiter_mut().on_submission_fail();
+                        }
                         break;
                     }
                 }
             }
             Err(err) => {
-                log::error!("Failed to create allocation directory for queue {queue_id}: {err:?}");
                 let queue = get_or_return!(autoalloc.get_queue_mut(queue_id));
-                queue.limiter_mut().on_submission_fail();
+                if !on_credentials_error(queue, queue_id, &err) {
+                    log::error!(
+                        "Failed to create allocation directory for queue {queue_id}: {err:?}"
+                    );
+                    queue.limiter_mut().on_submission_fail();
+                }
                 break;
             }
         }
+    }
+}
+
+/// Handles a failure of a queue handler that cannot authenticate to its allocation manager
+/// (see [`CredentialsUnavailable`](crate::server::autoalloc::queue::CredentialsUnavailable)).
+/// The problem is logged once, and it is not counted as a failure of the queue or its
+/// allocations, because the queue recovers by itself once the user provides new credentials.
+///
+/// Returns false, without doing anything, if the error has a different cause.
+fn on_credentials_error(
+    queue: &mut AllocationQueue,
+    queue_id: QueueId,
+    error: &anyhow::Error,
+) -> bool {
+    if !is_credentials_unavailable(error) {
+        return false;
+    }
+    if queue.set_credentials_unavailable(true) {
+        log::warn!(
+            "Queue {queue_id} cannot authenticate to its allocation manager: {error:#}. \
+No allocations will be submitted and the status of its allocations will not be updated \
+until valid credentials are provided."
+        );
+    } else {
+        log::debug!("Queue {queue_id} still cannot authenticate: {error:#}");
+    }
+    true
+}
+
+/// Records that a queue handler has authenticated to its allocation manager again.
+fn on_credentials_available(queue: &mut AllocationQueue, queue_id: QueueId) {
+    if queue.set_credentials_unavailable(false) {
+        log::info!("Queue {queue_id} can authenticate to its allocation manager again");
     }
 }
 
@@ -878,6 +922,7 @@ async fn refresh_queue_allocations(
     match result {
         Ok(mut status_map) => {
             let queue = get_or_return!(autoalloc.get_queue_mut(queue_id));
+            let mut credentials_available = true;
             log::debug!(
                 "Active allocations of queue {queue_id} before update\n{:?}",
                 queue.active_allocations().collect::<Vec<_>>()
@@ -900,6 +945,10 @@ async fn refresh_queue_allocations(
                         );
                     }
                     Err(error) => {
+                        if on_credentials_error(queue, queue_id, &error) {
+                            credentials_available = false;
+                            continue;
+                        }
                         log::warn!("Could not get status of allocation {allocation_id}: {error:?}");
 
                         // We failed to get a status of an allocation.
@@ -914,12 +963,19 @@ async fn refresh_queue_allocations(
                     }
                 }
             }
+            if credentials_available {
+                on_credentials_available(queue, queue_id);
+            }
             log::debug!(
                 "Active allocations of queue {queue_id} after update\n{:?}",
                 queue.active_allocations().collect::<Vec<_>>()
             );
         }
         Err(error) => {
+            let queue = get_or_return!(autoalloc.get_queue_mut(queue_id));
+            if on_credentials_error(queue, queue_id, &error) {
+                return;
+            }
             log::error!("Failed to get allocations status from queue {queue_id}: {error:?}");
             // We could not even communicate with the allocation manager.
             // Pessimistically bump the status error counter for all active allocations of the queue
@@ -1309,12 +1365,13 @@ mod tests {
     use crate::common::utils::time::mock_time::MockTime;
     use crate::server::autoalloc::process::{
         AutoallocSenders, QueryResponse, compute_submission_permit, do_periodic_update,
-        handle_message, perform_submits,
+        handle_message, perform_submits, refresh_queue_allocations,
     };
     use crate::server::autoalloc::queue::{
-        AllocationExternalStatus, AllocationStatusMap, AllocationSubmissionResult, QueueHandler,
-        SubmitMode,
+        AllocationExternalStatus, AllocationStatusMap, AllocationSubmissionResult,
+        CredentialsUnavailable, QueueHandler, SubmitMode,
     };
+    use crate::server::autoalloc::config::MAX_QUEUED_STATUS_ERROR_COUNT;
     use crate::server::autoalloc::service::AutoAllocMessage;
     use crate::server::autoalloc::state::{
         AllocationQueue, AllocationQueueState, AllocationState, AutoAllocState, RateLimiter,
@@ -2135,6 +2192,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn do_not_pause_queue_when_credentials_are_unavailable() {
+        run_test(async |mut ctx: TestCtx| {
+            let queue_id = ctx
+                .add_queue(
+                    Handler::create(
+                        WrappedRcRefCell::wrap(0),
+                        move |attempts, _| async move {
+                            // Alternate between failing before and during the submission
+                            let mut attempts = attempts.get_mut();
+                            *attempts += 1;
+                            let error = CredentialsUnavailable("token expired".to_string());
+                            if *attempts % 2 == 0 {
+                                return Err(error.into());
+                            }
+                            let dir = TempDir::with_prefix("hq").unwrap().keep();
+                            Ok(AllocationSubmissionResult::new(
+                                Err(anyhow::Error::from(error).context("submission failed")),
+                                dir.into(),
+                            ))
+                        },
+                        move |_, _| async move { Ok(Some(AllocationExternalStatus::Queued)) },
+                        |_, _| async move { Ok(()) },
+                    ),
+                    QueueBuilder::default()
+                        .backlog(5)
+                        .limiter_max_submit_fails(2),
+                )
+                .await;
+            let rq_id = ctx.default_rq_id();
+            ctx.create_simple_tasks(100, rq_id).await;
+
+            for _ in 0..4 {
+                ctx.try_submit().await;
+            }
+            ctx.check_queue_status(queue_id, AllocationQueueState::Active);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn keep_allocations_when_credentials_are_unavailable() {
+        run_test(async |mut ctx: TestCtx| {
+            let credentials_available = WrappedRcRefCell::wrap(true);
+            let available = credentials_available.clone();
+            let queue_id = ctx
+                .add_queue(
+                    Handler::create(
+                        WrappedRcRefCell::wrap(0),
+                        move |counter, _| async move {
+                            let mut counter = counter.get_mut();
+                            *counter += 1;
+                            Ok(AllocationSubmissionResult::new(
+                                Ok(counter.to_string()),
+                                PathBuf::default().into(),
+                            ))
+                        },
+                        move |_, _| {
+                            let available = *available.get();
+                            async move {
+                                if available {
+                                    Ok(Some(AllocationExternalStatus::Queued))
+                                } else {
+                                    Err(CredentialsUnavailable("token expired".to_string()).into())
+                                }
+                            }
+                        },
+                        |_, _| async move { Ok(()) },
+                    ),
+                    QueueBuilder::default().backlog(1),
+                )
+                .await;
+            let rq_id = ctx.default_rq_id();
+            ctx.create_simple_tasks(1, rq_id).await;
+            ctx.try_submit().await;
+            assert_eq!(ctx.get_allocations(queue_id).len(), 1);
+
+            *credentials_available.get_mut() = false;
+            for _ in 0..=MAX_QUEUED_STATUS_ERROR_COUNT {
+                ctx.refresh_allocations(queue_id).await;
+            }
+            let allocations = ctx.get_allocations(queue_id);
+            assert!(matches!(
+                allocations[0].status,
+                AllocationState::Queued {
+                    status_error_count: 0
+                }
+            ));
+
+            *credentials_available.get_mut() = true;
+            ctx.refresh_allocations(queue_id).await;
+            assert!(ctx.get_allocations(queue_id)[0].is_active());
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn pause_queue_when_allocation_fails_too_many_times() {
         run_test(async |mut ctx: TestCtx| {
             let queue_id = ctx
@@ -2349,6 +2502,10 @@ mod tests {
             perform_submits(&mut self.state, &self.senders)
                 .await
                 .unwrap();
+        }
+
+        async fn refresh_allocations(&mut self, queue_id: QueueId) {
+            refresh_queue_allocations(&self.senders.events, &mut self.state, queue_id).await;
         }
 
         async fn create_simple_tasks(&mut self, count: u64, resource_rq_id: ResourceRqId) {

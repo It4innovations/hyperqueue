@@ -209,6 +209,9 @@ pub struct AllocationQueue {
     /// Worker resources from a worker that connected from an allocation
     /// attached to this queue.
     worker_resources: Option<ResourceDescriptor>,
+    /// Set while the handler cannot authenticate to the allocation manager, so that the
+    /// problem is logged once rather than on every attempt.
+    credentials_unavailable: bool,
 }
 
 impl AllocationQueue {
@@ -227,7 +230,14 @@ impl AllocationQueue {
             allocations: Default::default(),
             rate_limiter,
             worker_resources,
+            credentials_unavailable: false,
         }
+    }
+
+    /// Records whether the handler could authenticate to the allocation manager.
+    /// Returns true if this changes the previously recorded state.
+    pub fn set_credentials_unavailable(&mut self, unavailable: bool) -> bool {
+        std::mem::replace(&mut self.credentials_unavailable, unavailable) != unavailable
     }
 
     pub fn state(&self) -> &AllocationQueueState {
