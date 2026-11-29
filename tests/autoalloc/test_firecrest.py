@@ -2,6 +2,8 @@ import json
 import os
 from typing import List, Optional
 
+import pytest
+
 from ..conftest import HqEnv
 from ..utils.wait import wait_until
 from .mock.firecrest import MockFirecrest
@@ -390,7 +392,7 @@ def test_firecrest_home_not_owned_by_user(hq_env: HqEnv):
             hq_env,
             mock,
             remote_server_dir=None,
-            expect_fail="is not owned by the user `testuser`",
+            expect_fail="probably not their home directory; use `--remote-server-dir`",
         )
         assert mock.counter("POST /filesystem/ops/mkdir") == 0
 
@@ -403,8 +405,36 @@ def test_firecrest_no_users_filesystem(hq_env: HqEnv):
             hq_env,
             mock,
             remote_server_dir=None,
-            expect_fail="does not report a `users` filesystem",
+            expect_fail="does not report a `users` filesystem for the system `daint`; use `--remote-server-dir`",
         )
+
+
+def test_firecrest_home_directory_missing(hq_env: HqEnv):
+    with MockFirecrest() as mock:
+        start_server(hq_env)
+        with mock.lock:
+            del mock.directories[mock.home]
+        add_queue(
+            hq_env,
+            mock,
+            remote_server_dir=None,
+            expect_fail=f"The expected home directory `{mock.home}` does not exist; use `--remote-server-dir`",
+        )
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_firecrest_home_directory_api_error_has_no_hint(hq_env: HqEnv, code: int):
+    with MockFirecrest() as mock:
+        start_server(hq_env)
+        # Rejected requests would also fail the job submission, so `--remote-server-dir`
+        # would not help. A 401 fails twice, so that the retry with a fresh token fails too.
+        mock.fail_next_api_request(code, count=2 if code == 401 else 1)
+        with pytest.raises(Exception) as error:
+            add_queue(hq_env, mock, remote_server_dir=None)
+        output = str(error.value)
+        assert "FirecREST system list query failed" in output
+        assert f"HTTP status {code}" in output
+        assert "--remote-server-dir" not in output
 
 
 def test_firecrest_dry_run_without_server_dir(hq_env: HqEnv):

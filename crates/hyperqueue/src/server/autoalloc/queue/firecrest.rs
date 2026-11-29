@@ -309,6 +309,9 @@ impl FirecrestContext {
     /// FirecREST only accepts absolute paths and does not report the home directory, so it is
     /// derived from the filesystem marked as `users` and the user name, and then verified by
     /// checking that the directory is owned by the user.
+    ///
+    /// Only the errors caused by the derivation itself suggest `--remote-server-dir`; a failed
+    /// API request (e.g. a rejected token) would fail the job submission in the same way.
     async fn home_directory(&self) -> AutoAllocResult<String> {
         let systems: SystemsResponse = self
             .get_json(&self.status_url("systems"), &[], "system list query")
@@ -319,7 +322,7 @@ impl FirecrestContext {
             .find(|system| system.name == self.config.system)
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "FirecREST does not know the system `{}`",
+                    "FirecREST does not know the system `{}`; {REMOTE_SERVER_DIR_HINT}",
                     self.config.system
                 )
             })?
@@ -329,7 +332,8 @@ impl FirecrestContext {
             .find(|fs| fs.data_type == "users")
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "FirecREST does not report a `users` filesystem for the system `{}`",
+                    "FirecREST does not report a `users` filesystem for the system `{}`; \
+{REMOTE_SERVER_DIR_HINT}",
                     self.config.system
                 )
             })?;
@@ -347,19 +351,32 @@ impl FirecrestContext {
             user_info.user.name
         );
 
-        let stat: StatResponse = self
-            .get_json(
-                &self.filesystem_url("stat"),
-                &[("path", &home)],
-                "stat of the home directory",
-            )
+        let url = self.filesystem_url("stat");
+        let response = self
+            .request_with_auth_retry(|token| {
+                self.client
+                    .get(&url)
+                    .query(&[("path", &home)])
+                    .bearer_auth(token)
+            })
+            .await?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            anyhow::bail!(
+                "The expected home directory `{home}` does not exist; {REMOTE_SERVER_DIR_HINT}"
+            );
+        }
+        let response = check_response(response)
             .await
-            .with_context(|| format!("Cannot find the home directory `{home}`"))?;
+            .context("FirecREST stat of the home directory failed")?;
+        let stat: StatResponse = response
+            .json()
+            .await
+            .context("Cannot parse FirecREST stat response")?;
         let uid = json_value_to_string(&user_info.user.id);
         if json_value_to_string(&stat.output.uid) != uid {
             anyhow::bail!(
                 "The directory `{home}` is not owned by the user `{}` (uid {uid}), so it is \
-probably not their home directory",
+probably not their home directory; {REMOTE_SERVER_DIR_HINT}",
                 user_info.user.name
             );
         }
@@ -615,6 +632,10 @@ fn form_urlencode(value: &str) -> String {
     form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
 
+/// Advice for the errors that prevent the server from choosing where to upload the worker
+/// access file on the cluster.
+const REMOTE_SERVER_DIR_HINT: &str = "use `--remote-server-dir` and copy the access file manually";
+
 /// Returns the directory on the cluster that contains the worker access file.
 ///
 /// If the user has not provided it, the worker part of the access file of this server is
@@ -644,16 +665,16 @@ async fn ensure_remote_server_dir(
     {
         anyhow::bail!(
             "The server UID `{server_uid}` cannot be used to name the directory with the \
-access file on the cluster; use `--remote-server-dir` and copy the access file manually"
+access file on the cluster; {REMOTE_SERVER_DIR_HINT}"
         );
     }
     let (_, worker_record) = record.split();
     let content = serde_json::to_vec_pretty(&worker_record)?;
 
-    let home = ctx.home_directory().await.context(
-        "Cannot determine the home directory on the cluster; use `--remote-server-dir` \
-and copy the access file manually",
-    )?;
+    let home = ctx
+        .home_directory()
+        .await
+        .context("Cannot determine the home directory on the cluster")?;
     let directory = format!("{home}/{REMOTE_ACCESS_DIR}/{server_uid}");
     ctx.upload_private_file(&directory, ACCESS_FILE_NAME, content)
         .await
@@ -730,10 +751,10 @@ impl QueueHandler for FirecrestHandler {
                 // upload anything. It only checks that the upload location can be found;
                 // the test allocation is canceled right away anyway.
                 (SubmitMode::DryRun, None) => {
-                    let home = ctx.home_directory().await.context(
-                        "Cannot determine the home directory on the cluster; use \
-`--remote-server-dir` and copy the access file manually",
-                    )?;
+                    let home = ctx
+                        .home_directory()
+                        .await
+                        .context("Cannot determine the home directory on the cluster")?;
                     format!("{home}/{REMOTE_ACCESS_DIR}/dry-run")
                 }
                 _ => remote_server_dir
