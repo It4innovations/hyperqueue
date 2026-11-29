@@ -204,14 +204,17 @@ impl FirecrestContext {
             "Fetching FirecREST auth token from {}",
             self.config.token_url
         );
+        // RFC 6749 §2.3.1: every authorization server must support HTTP Basic client
+        // authentication (body credentials are optional, and Keycloak clients can be set
+        // to reject them). The id and secret are form-urlencoded before being encoded.
         let response = self
             .client
             .post(&self.config.token_url)
-            .form(&[
-                ("grant_type", "client_credentials"),
-                ("client_id", &self.config.client_id),
-                ("client_secret", &self.client_secret),
-            ])
+            .basic_auth(
+                form_urlencode(&self.config.client_id),
+                Some(form_urlencode(&self.client_secret)),
+            )
+            .form(&[("grant_type", "client_credentials")])
             .send()
             .await
             .context("Cannot reach the OAuth2 token endpoint")?;
@@ -606,6 +609,12 @@ fn parse_job_status(job: &JobModel) -> AutoAllocResult<AllocationExternalStatus>
     Ok(status)
 }
 
+/// Encodes a value with the `application/x-www-form-urlencoded` algorithm, as required for
+/// the client id and secret of HTTP Basic client authentication (RFC 6749 §2.3.1).
+fn form_urlencode(value: &str) -> String {
+    form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+
 /// Returns the directory on the cluster that contains the worker access file.
 ///
 /// If the user has not provided it, the worker part of the access file of this server is
@@ -843,6 +852,12 @@ impl QueueHandler for FirecrestHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn form_urlencode_client_credentials() {
+        assert_eq!(form_urlencode("hq-client_1.x~"), "hq-client_1.x%7E");
+        assert_eq!(form_urlencode("a:b/c+d e%"), "a%3Ab%2Fc%2Bd+e%25");
+    }
 
     fn job(state: &str, start: Option<i64>, end: Option<i64>) -> JobModel {
         JobModel {

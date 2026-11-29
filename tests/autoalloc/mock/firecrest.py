@@ -7,7 +7,7 @@ the firecrest backend talks to an HTTP API, so this mock runs a real HTTP server
 ephemeral localhost port inside the pytest process.
 
 Mocked endpoints (response shapes follow the firecrest-v2 sources):
-    POST   /token                       -> {"access_token", "expires_in"}
+    POST   /token                       -> {"access_token", "expires_in"} (HTTP Basic client auth)
     POST   /compute/{system}/jobs       -> {"jobId": "<n>"}
     GET    /compute/{system}/jobs       -> {"jobs": [...]}     (includes "jobId")
     GET    /compute/{system}/jobs/{id}  -> {"jobs": [<job>]} or 404
@@ -25,6 +25,8 @@ The remote filesystem is simulated by the `directories` (path -> mode) and `file
 relative paths.
 """
 
+import base64
+import binascii
 import email.parser
 import email.policy
 import hashlib
@@ -34,8 +36,8 @@ import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Dict, List, Optional
-from urllib.parse import parse_qs, urlsplit
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, unquote_plus, urlsplit
 
 
 class MockFirecrest:
@@ -44,6 +46,8 @@ class MockFirecrest:
         # Submissions as dicts with "name", "working_directory" and "script" keys
         self.submitted: List[dict] = []
         self.token_counter = 0
+        # Decoded (client_id, client_secret) of every successful token request
+        self.token_credentials: List[Tuple[str, str]] = []
         # "METHOD endpoint" -> number of requests
         self.counters: Dict[str, int] = {}
         self.deleted_jobs: List[str] = []
@@ -167,9 +171,18 @@ class MockFirecrest:
                         mock.token_counter += 1
                         n = mock.token_counter
                         expires = mock.token_expires_in
-                    if b"client_id=" not in body or b"client_secret=" not in body:
-                        self.reply(401, {"error": "invalid_client"})
+                    # Like a Keycloak client that requires `client_secret_basic`: the
+                    # credentials must come in the Authorization header, not in the body
+                    form = parse_qs(body.decode())
+                    credentials = parse_basic_auth(self.headers.get("Authorization", ""))
+                    if form.get("grant_type") != ["client_credentials"]:
+                        self.reply(400, {"error": "unsupported_grant_type"})
                         return
+                    if credentials is None or "client_id" in form or "client_secret" in form:
+                        self.reply(401, {"error": "unauthorized_client"})
+                        return
+                    with mock.lock:
+                        mock.token_credentials.append(credentials)
                     token = {"access_token": f"mock-token-{n}"}
                     if expires is not None:
                         token["expires_in"] = expires
@@ -368,6 +381,23 @@ class MockFirecrest:
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=5)
+
+
+def parse_basic_auth(header: str) -> Optional[Tuple[str, str]]:
+    """
+    Decodes HTTP Basic client credentials, which RFC 6749 §2.3.1 requires to be
+    form-urlencoded before they are base64-encoded.
+    """
+    if not header.startswith("Basic "):
+        return None
+    try:
+        decoded = base64.b64decode(header[len("Basic ") :], validate=True).decode()
+    except (binascii.Error, UnicodeDecodeError):
+        return None
+    client_id, sep, client_secret = decoded.partition(":")
+    if not sep:
+        return None
+    return unquote_plus(client_id), unquote_plus(client_secret)
 
 
 def job_response(job_id: str, job: dict) -> dict:
