@@ -135,6 +135,16 @@ def test_firecrest_dry_run_token_error(hq_env: HqEnv):
         )
 
 
+def test_firecrest_token_basic_auth(hq_env: HqEnv):
+    secret = "s3cr:et/+ %&="
+    with MockFirecrest() as mock:
+        start_server(hq_env, secret=secret)
+        hq_env.command(["alloc", "dry-run", "firecrest"] + firecrest_queue_args(mock))
+
+        # The client credentials survive form-urlencoding into the Basic auth header
+        assert mock.token_credentials == [("test-client", secret)]
+
+
 def test_firecrest_dry_run_submit_error(hq_env: HqEnv):
     with MockFirecrest() as mock:
         start_server(hq_env)
