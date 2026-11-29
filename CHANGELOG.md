@@ -8,6 +8,11 @@
   [FirecREST](https://eth-cscs.github.io/firecrest-v2/) API (`hq alloc add firecrest`).
   Unlike the PBS/Slurm backends, it does not require the server to run on the target
   cluster.
+* FirecREST allocation queues can also authenticate with an access token from a file
+  (`--access-token-file`), e.g. a personal token from a web portal on sites that do
+  not offer client credentials (LUMI). The server reads the file whenever it needs a
+  token, so an expiring token is replaced by overwriting the file. While the token is
+  expired, the queue waits for a new one instead of being paused.
 * Python API `crash_limit` now accepts `"unlimited"` and `"never-restart"` (and `0` is rejected)
 * `hq server start --auto-forget=<duration>` makes the server automatically forget completed jobs
   that finished more than the given duration ago (e.g. `--auto-forget=7d`)
