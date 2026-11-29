@@ -905,3 +905,26 @@ def test_firecrest_rejected_access_token_keeps_queue(hq_env: HqEnv, tmp_path):
         table = hq_env.command(["alloc", "list"], as_table=True)
         table.check_column_value("State", 0, "ACTIVE")
         wait_for_alloc(hq_env, "QUEUED", "1")
+
+
+def test_firecrest_access_token_expiration_warning(hq_env: HqEnv, tmp_path):
+    token_file = tmp_path / "token"
+    token = make_jwt("user", expires_in=30 * 60)
+    write_token(token_file, token)
+    with MockFirecrest() as mock:
+        mock.user_tokens.add(token)
+        start_server(hq_env)
+        prepare_tasks(hq_env)
+        add_queue(hq_env, mock, access_token_file=str(token_file))
+        wait_for_alloc(hq_env, "QUEUED", "1")
+
+        def server_log() -> str:
+            with open(hq_env.work_path / "server.out") as file:
+                return file.read()
+
+        # Wait for a few more reads of the token by status refreshes
+        requests = len(mock.bearer_tokens)
+        wait_until(lambda: len(mock.bearer_tokens) > requests + 3)
+        log = server_log()
+        assert "Using a new FirecREST access token" in log and "it expires at" in log
+        assert log.count("replace it with a new one to keep submitting allocations") == 1
