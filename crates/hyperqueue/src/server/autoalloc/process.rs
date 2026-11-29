@@ -1363,6 +1363,7 @@ mod tests {
     };
     use crate::common::rpc::ResponseToken;
     use crate::common::utils::time::mock_time::MockTime;
+    use crate::server::autoalloc::config::MAX_QUEUED_STATUS_ERROR_COUNT;
     use crate::server::autoalloc::process::{
         AutoallocSenders, QueryResponse, compute_submission_permit, do_periodic_update,
         handle_message, perform_submits, refresh_queue_allocations,
@@ -1371,7 +1372,6 @@ mod tests {
         AllocationExternalStatus, AllocationStatusMap, AllocationSubmissionResult,
         CredentialsUnavailable, QueueHandler, SubmitMode,
     };
-    use crate::server::autoalloc::config::MAX_QUEUED_STATUS_ERROR_COUNT;
     use crate::server::autoalloc::service::AutoAllocMessage;
     use crate::server::autoalloc::state::{
         AllocationQueue, AllocationQueueState, AllocationState, AutoAllocState, RateLimiter,
