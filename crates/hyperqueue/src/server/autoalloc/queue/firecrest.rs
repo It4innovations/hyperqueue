@@ -40,7 +40,7 @@ use crate::server::autoalloc::queue::{
     SubmitMode,
 };
 use crate::server::autoalloc::{
-    Allocation, AutoAllocResult, FirecrestQueueParams, QueueId, QueueInfo,
+    Allocation, AutoAllocResult, FirecrestAuth, FirecrestQueueParams, QueueId, QueueInfo,
 };
 use tako::Map;
 
@@ -66,6 +66,43 @@ struct CachedToken {
     expires_at: Option<Instant>,
 }
 
+/// Where the bearer tokens come from; built from [`FirecrestAuth`] when the handler is
+/// created, so that it can hold the secret that the queue parameters must not contain.
+enum TokenSource {
+    ClientCredentials {
+        token_url: String,
+        client_id: String,
+        client_secret: String,
+        /// Where the secret came from, to point the user to it when it is rejected
+        client_secret_env: String,
+    },
+}
+
+impl TokenSource {
+    fn new(auth: &FirecrestAuth) -> anyhow::Result<Self> {
+        match auth {
+            FirecrestAuth::ClientCredentials {
+                token_url,
+                client_id,
+                client_secret_env,
+            } => {
+                let client_secret = std::env::var(client_secret_env).map_err(|_| {
+                    anyhow::anyhow!(
+                        "The environment variable `{client_secret_env}` with the FirecREST \
+client secret is not set in the environment of the server"
+                    )
+                })?;
+                Ok(Self::ClientCredentials {
+                    token_url: token_url.clone(),
+                    client_id: client_id.clone(),
+                    client_secret,
+                    client_secret_env: client_secret_env.clone(),
+                })
+            }
+        }
+    }
+}
+
 /// Shared context for performing authenticated FirecREST requests.
 /// It is cheaply cloneable so that it can be moved into the `'static` futures returned
 /// by the [`QueueHandler`] methods.
@@ -77,7 +114,7 @@ struct CachedToken {
 struct FirecrestContext {
     client: reqwest::Client,
     config: Rc<FirecrestQueueParams>,
-    client_secret: Rc<String>,
+    token_source: Rc<TokenSource>,
     token: Rc<Mutex<Option<CachedToken>>>,
 }
 
@@ -186,8 +223,8 @@ struct ChecksumModel {
 }
 
 impl FirecrestContext {
-    /// Returns a valid bearer token, fetching a fresh one through the OAuth2
-    /// client-credentials grant if the cached one is missing or about to expire.
+    /// Returns a valid bearer token, obtaining a fresh one from the token source if the
+    /// cached one is missing or about to expire.
     /// A token without a known lifetime is kept until a request is rejected with 401
     /// (see [`Self::request_with_auth_retry`]).
     async fn bearer_token(&self) -> AutoAllocResult<String> {
@@ -200,29 +237,49 @@ impl FirecrestContext {
             return Ok(token.token.clone());
         }
 
-        log::debug!(
-            "Fetching FirecREST auth token from {}",
-            self.config.token_url
-        );
+        let fresh = match self.token_source.as_ref() {
+            TokenSource::ClientCredentials {
+                token_url,
+                client_id,
+                client_secret,
+                client_secret_env,
+            } => {
+                self.client_credentials_token(
+                    token_url,
+                    client_id,
+                    client_secret,
+                    client_secret_env,
+                )
+                .await?
+            }
+        };
+        *cached = Some(fresh.clone());
+        Ok(fresh.token)
+    }
+
+    /// Fetches a token through the OAuth2 client-credentials grant.
+    async fn client_credentials_token(
+        &self,
+        token_url: &str,
+        client_id: &str,
+        client_secret: &str,
+        client_secret_env: &str,
+    ) -> AutoAllocResult<CachedToken> {
+        log::debug!("Fetching FirecREST auth token from {token_url}");
         // RFC 6749 §2.3.1: every authorization server must support HTTP Basic client
         // authentication (body credentials are optional, and Keycloak clients can be set
         // to reject them). The id and secret are form-urlencoded before being encoded.
         let response = self
             .client
-            .post(&self.config.token_url)
+            .post(token_url)
             .basic_auth(
-                form_urlencode(&self.config.client_id),
-                Some(form_urlencode(&self.client_secret)),
+                form_urlencode(client_id),
+                Some(form_urlencode(client_secret)),
             )
             .form(&[("grant_type", "client_credentials")])
             .send()
             .await
-            .with_context(|| {
-                format!(
-                    "Cannot reach the OAuth2 token endpoint `{}`",
-                    self.config.token_url
-                )
-            })?;
+            .with_context(|| format!("Cannot reach the OAuth2 token endpoint `{token_url}`"))?;
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
@@ -236,10 +293,10 @@ impl FirecrestContext {
                 format!(
                     "The OAuth2 token endpoint `{}` rejected the FirecREST client credentials; \
 check `--client-id` and the client secret in the environment variable `{}` of the server",
-                    self.config.token_url, self.config.client_secret_env
+                    token_url, client_secret_env
                 )
             } else {
-                format!("OAuth2 token request to `{}` failed", self.config.token_url)
+                format!("OAuth2 token request to `{token_url}` failed")
             };
             return Err(response_error(status, &body).context(message));
         }
@@ -248,14 +305,12 @@ check `--client-id` and the client secret in the environment variable `{}` of th
             .await
             .context("Cannot parse OAuth2 token response")?;
 
-        let fresh = CachedToken {
+        Ok(CachedToken {
             token: token.access_token,
             expires_at: token
                 .expires_in
                 .map(|secs| Instant::now() + Duration::from_secs(secs)),
-        };
-        *cached = Some(fresh.clone());
-        Ok(fresh.token)
+        })
     }
 
     /// Drops the cached token, but only if it is still the one that was just rejected;
@@ -766,13 +821,7 @@ impl FirecrestHandler {
         config: FirecrestQueueParams,
     ) -> anyhow::Result<Self> {
         config.validate()?;
-        let client_secret = std::env::var(&config.client_secret_env).map_err(|_| {
-            anyhow::anyhow!(
-                "The environment variable `{}` with the FirecREST client secret is not set \
-in the environment of the server",
-                config.client_secret_env
-            )
-        })?;
+        let token_source = TokenSource::new(&config.auth)?;
         let client = reqwest::Client::builder()
             .timeout(HTTP_TIMEOUT)
             .build()
@@ -782,7 +831,7 @@ in the environment of the server",
             ctx: FirecrestContext {
                 client,
                 config: Rc::new(config),
-                client_secret: Rc::new(client_secret),
+                token_source: Rc::new(token_source),
                 token: Rc::new(Mutex::new(None)),
             },
             server_directory,

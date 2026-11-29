@@ -57,14 +57,8 @@ pub struct FirecrestQueueParams {
     pub api_url: String,
     /// Name of the target system (cluster), e.g. `daint`
     pub system: String,
-    /// OAuth2 token endpoint used for the client credentials grant
-    pub token_url: String,
-    /// OAuth2 client ID
-    pub client_id: String,
-    /// Name of an environment variable (in the environment of the **server**) that holds
-    /// the OAuth2 client secret. The secret itself is deliberately never stored here,
-    /// because queue parameters are persisted into the journal.
-    pub client_secret_env: String,
+    /// How the server authenticates to the FirecREST API
+    pub auth: FirecrestAuth,
     /// Path to the `hq` binary on the target cluster
     pub remote_hq_path: String,
     /// Directory on the target cluster that contains the worker access file (`access.json`).
@@ -73,6 +67,23 @@ pub struct FirecrestQueueParams {
     pub remote_server_dir: Option<String>,
     /// Existing directory on the target cluster where allocation stdout/stderr are written
     pub remote_workdir: String,
+}
+
+/// How the server obtains the bearer tokens for the FirecREST API.
+///
+/// No secret is ever stored here, because queue parameters are persisted into the journal.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub enum FirecrestAuth {
+    /// The OAuth2 client credentials grant
+    ClientCredentials {
+        /// OAuth2 token endpoint
+        token_url: String,
+        /// OAuth2 client ID
+        client_id: String,
+        /// Name of an environment variable (in the environment of the **server**) that
+        /// holds the OAuth2 client secret
+        client_secret_env: String,
+    },
 }
 
 impl FirecrestQueueParams {
