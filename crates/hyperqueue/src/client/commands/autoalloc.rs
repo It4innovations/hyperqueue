@@ -9,7 +9,8 @@ use crate::common::manager::info::ManagerType;
 use crate::common::utils::time::parse_hms_or_human_time;
 use crate::rpc_call;
 use crate::server::autoalloc::{
-    Allocation, AllocationId, AllocationState, FirecrestQueueParams, QueueId, QueueParameters,
+    Allocation, AllocationId, AllocationState, FirecrestAuth, FirecrestQueueParams, QueueId,
+    QueueParameters,
 };
 use crate::server::bootstrap::get_client_session;
 use crate::transfer::connection::ClientSession;
@@ -515,9 +516,11 @@ fn firecrest_args_to_params(opts: FirecrestQueueOpts) -> anyhow::Result<QueuePar
     let firecrest = FirecrestQueueParams {
         api_url,
         system,
-        token_url,
-        client_id,
-        client_secret_env,
+        auth: FirecrestAuth::ClientCredentials {
+            token_url,
+            client_id,
+            client_secret_env,
+        },
         remote_hq_path,
         remote_server_dir,
         remote_workdir,
