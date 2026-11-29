@@ -50,6 +50,10 @@ use tako::Map;
 /// could otherwise be rejected mid-flight.
 const TOKEN_EXPIRATION_SLACK: Duration = Duration::from_secs(30);
 
+/// How long before the expiration of a token from a file the user is warned to replace it.
+/// Personal tokens are typically valid for a day.
+const TOKEN_FILE_EXPIRATION_WARNING: Duration = Duration::from_secs(60 * 60);
+
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Directory (relative to the home directory on the cluster) where the server uploads
@@ -79,8 +83,7 @@ enum TokenSource {
     },
     AccessTokenFile {
         path: PathBuf,
-        /// The token that was read from the file last time, to log when it changes
-        last_token: RefCell<Option<String>>,
+        last_read: RefCell<TokenFileState>,
     },
 }
 
@@ -109,32 +112,69 @@ client secret is not set in the environment of the server"
             // the queue from being restored from the journal, the user can fix it later.
             FirecrestAuth::AccessTokenFile { path } => Ok(Self::AccessTokenFile {
                 path: path.clone(),
-                last_token: RefCell::new(None),
+                last_read: RefCell::new(TokenFileState::default()),
             }),
         }
     }
 }
 
-/// Reads the access token from the file, and logs when the user has replaced it.
-/// The user can fix all errors by writing a valid token into the file, so they are
-/// reported as [`CredentialsUnavailable`].
+/// What was logged about the token that was read from a token file last time, so that
+/// every message is logged once per token rather than for every request.
+#[derive(Default)]
+struct TokenFileState {
+    token: Option<String>,
+    expiration_warned: bool,
+}
+
+/// Reads the access token from the file, logs when the user has replaced it, and warns
+/// when it is about to expire. The user can fix all errors by writing a valid token into
+/// the file, so they are reported as [`CredentialsUnavailable`].
 fn read_new_token_file(
     path: &Path,
-    last_token: &RefCell<Option<String>>,
+    last_read: &RefCell<TokenFileState>,
 ) -> AutoAllocResult<String> {
-    let token =
+    let (token, expires_at) =
         read_token_file(path).map_err(|error| CredentialsUnavailable(format!("{error:#}")))?;
-    let mut last_token = last_token.borrow_mut();
-    if last_token.as_deref() != Some(token.as_str()) {
-        log::info!("Using a new FirecREST access token from {path:?}");
+    let mut last_read = last_read.borrow_mut();
+    if last_read.token.as_deref() != Some(token.as_str()) {
+        match expires_at {
+            Some(expires_at) => log::info!(
+                "Using a new FirecREST access token from {path:?}, it expires at {}",
+                format_local_time(expires_at)
+            ),
+            None => log::info!(
+                "Using a new FirecREST access token from {path:?}, its expiration is unknown"
+            ),
+        }
         warn_if_readable_by_others(path);
-        *last_token = Some(token.clone());
+        *last_read = TokenFileState {
+            token: Some(token.clone()),
+            expiration_warned: false,
+        };
+    }
+    if !last_read.expiration_warned
+        && let Some(expires_at) = expires_at
+        && expires_at <= SystemTime::now() + TOKEN_FILE_EXPIRATION_WARNING
+    {
+        log::warn!(
+            "The FirecREST access token in {path:?} expires at {}; replace it with a new one \
+to keep submitting allocations",
+            format_local_time(expires_at)
+        );
+        last_read.expiration_warned = true;
     }
     Ok(token)
 }
 
-/// Reads an access token provided by the user in a file.
-fn read_token_file(path: &Path) -> AutoAllocResult<String> {
+fn format_local_time(time: SystemTime) -> String {
+    chrono::DateTime::<chrono::Local>::from(time)
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string()
+}
+
+/// Reads an access token provided by the user in a file, together with its expiration
+/// (if it is known).
+fn read_token_file(path: &Path) -> AutoAllocResult<(String, Option<SystemTime>)> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("Cannot read the FirecREST access token file {path:?}"))?;
     let token = content.trim();
@@ -148,10 +188,10 @@ fn read_token_file(path: &Path) -> AutoAllocResult<String> {
     {
         anyhow::bail!(
             "The FirecREST access token in {path:?} expired at {}; replace it with a new one",
-            chrono::DateTime::<chrono::Local>::from(expires_at).format("%Y-%m-%d %H:%M:%S")
+            format_local_time(expires_at)
         );
     }
-    Ok(token.to_string())
+    Ok((token.to_string(), expires_at))
 }
 
 /// The token grants the same access as the user's login, so warn (like SSH does for
@@ -318,8 +358,8 @@ impl FirecrestContext {
         let (token_url, client_id, client_secret, client_secret_env) =
             match self.token_source.as_ref() {
                 // Read on every use, so that a replaced token is picked up right away
-                TokenSource::AccessTokenFile { path, last_token } => {
-                    return read_new_token_file(path, last_token);
+                TokenSource::AccessTokenFile { path, last_read } => {
+                    return read_new_token_file(path, last_read);
                 }
                 TokenSource::ClientCredentials {
                     token_url,
@@ -1086,8 +1126,8 @@ impl QueueHandler for FirecrestHandler {
         Box::pin(async move {
             // Unlike the client secret, the token file is not read when the handler is
             // created, so check it here to report a missing or expired token right away.
-            if let TokenSource::AccessTokenFile { path, last_token } = ctx.token_source.as_ref() {
-                read_new_token_file(path, last_token)?;
+            if let TokenSource::AccessTokenFile { path, last_read } = ctx.token_source.as_ref() {
+                read_new_token_file(path, last_read)?;
             }
             remote_server_dir
                 .get_or_try_init(|| ensure_remote_server_dir(&ctx, &server_directory))
@@ -1184,7 +1224,9 @@ mod tests {
                 + 3600
         ));
         let (_dir, path) = token_file(&format!("  {token}\n"));
-        assert_eq!(read_token_file(&path).unwrap(), token);
+        let (read, expires_at) = read_token_file(&path).unwrap();
+        assert_eq!(read, token);
+        assert!(expires_at.is_some());
     }
 
     #[test]
