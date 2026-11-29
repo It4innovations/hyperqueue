@@ -248,6 +248,20 @@ pub enum AllocationExternalStatus {
 
 pub type AllocationStatusMap = Map<AllocationId, AutoAllocResult<AllocationExternalStatus>>;
 
+/// Error of a [`QueueHandler`] that cannot authenticate to its allocation manager until the
+/// user provides new credentials, e.g. because an access token has expired.
+///
+/// Nothing is wrong with the queue or its allocations in that case, so such failures do not
+/// count towards pausing the queue or towards considering its allocations finished.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct CredentialsUnavailable(pub String);
+
+/// Returns true if the error was caused by [`CredentialsUnavailable`].
+pub fn is_credentials_unavailable(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<CredentialsUnavailable>().is_some()
+}
+
 /// Handler that can communicate with some allocation queue (e.g. PBS/Slurm queue)
 pub trait QueueHandler {
     /// Submit an allocation that will start the corresponding number of workers.
