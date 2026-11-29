@@ -86,7 +86,7 @@ enum AddQueueCommand {
     /// Create a SLURM allocation queue
     Slurm(SharedQueueOpts),
     /// Create an allocation queue submitting Slurm jobs through a FirecREST API
-    Firecrest(FirecrestQueueOpts),
+    Firecrest(Box<FirecrestQueueOpts>),
 }
 
 #[derive(Parser)]
@@ -291,7 +291,7 @@ enum DryRunCommand {
     /// Try to create a SLURM allocation
     Slurm(SharedQueueOpts),
     /// Try to create a Slurm allocation through a FirecREST API
-    Firecrest(FirecrestQueueOpts),
+    Firecrest(Box<FirecrestQueueOpts>),
 }
 
 #[derive(Parser)]
@@ -597,7 +597,7 @@ async fn dry_run_command(mut session: ClientSession, opts: DryRunOpts) -> anyhow
     let parameters = match opts.subcmd {
         DryRunCommand::Pbs(params) => args_to_params(ManagerType::Pbs, params),
         DryRunCommand::Slurm(params) => args_to_params(ManagerType::Slurm, params),
-        DryRunCommand::Firecrest(params) => firecrest_args_to_params(params),
+        DryRunCommand::Firecrest(params) => firecrest_args_to_params(*params),
     };
     let message = FromClientMessage::AutoAlloc(AutoAllocRequest::DryRun {
         parameters: parameters?,
@@ -627,7 +627,7 @@ async fn add_queue(mut session: ClientSession, opts: AddQueueOpts) -> anyhow::Re
         }
         AddQueueCommand::Firecrest(params) => {
             let no_dry_run = params.shared.no_dry_run;
-            (firecrest_args_to_params(params), !no_dry_run)
+            (firecrest_args_to_params(*params), !no_dry_run)
         }
     };
 
