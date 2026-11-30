@@ -133,7 +133,7 @@ def test_firecrest_dry_run_token_error(hq_env: HqEnv):
         mock.fail_next_token_request(401)
         hq_env.command(
             ["alloc", "dry-run", "firecrest"] + firecrest_queue_args(mock),
-            expect_fail="OAuth2 token request failed",
+            expect_fail="rejected the FirecREST client credentials; check `--client-id` and the client secret in the environment variable `HQ_FIRECREST_CLIENT_SECRET` of the server",
         )
 
 
@@ -145,6 +145,33 @@ def test_firecrest_token_basic_auth(hq_env: HqEnv):
 
         # The client credentials survive form-urlencoding into the Basic auth header
         assert mock.token_credentials == [("test-client", secret)]
+
+
+@pytest.mark.parametrize("remote_server_dir", [REMOTE_SERVER_DIR, None])
+def test_firecrest_token_error_message(hq_env: HqEnv, remote_server_dir: Optional[str]):
+    with MockFirecrest() as mock:
+        start_server(hq_env)
+        mock.fail_next_token_request(401)
+        # The error names the rejected credentials, whichever request needed the token first
+        with pytest.raises(Exception) as error:
+            hq_env.command(
+                ["alloc", "dry-run", "firecrest"] + firecrest_queue_args(mock, remote_server_dir=remote_server_dir)
+            )
+        output = str(error.value)
+        assert "rejected the FirecREST client credentials" in output
+        assert "HTTP status 401" in output
+        assert "home directory" not in output
+        assert "--remote-server-dir" not in output
+
+
+def test_firecrest_token_server_error(hq_env: HqEnv):
+    with MockFirecrest() as mock:
+        start_server(hq_env)
+        mock.fail_next_token_request(500)
+        hq_env.command(
+            ["alloc", "dry-run", "firecrest"] + firecrest_queue_args(mock),
+            expect_fail=f"OAuth2 token request to `{mock.token_url}` failed",
+        )
 
 
 def test_firecrest_dry_run_submit_error(hq_env: HqEnv):
