@@ -217,10 +217,29 @@ impl FirecrestContext {
             .form(&[("grant_type", "client_credentials")])
             .send()
             .await
-            .context("Cannot reach the OAuth2 token endpoint")?;
-        let response = check_response(response)
-            .await
-            .context("OAuth2 token request failed")?;
+            .with_context(|| {
+                format!(
+                    "Cannot reach the OAuth2 token endpoint `{}`",
+                    self.config.token_url
+                )
+            })?;
+        // Keycloak answers invalid client credentials with 401, other servers with 400
+        // (RFC 6749 §5.2 `invalid_client`)
+        let rejected = matches!(
+            response.status(),
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::BAD_REQUEST
+        );
+        let response = check_response(response).await.with_context(|| {
+            if rejected {
+                format!(
+                    "The OAuth2 token endpoint `{}` rejected the FirecREST client credentials; \
+check `--client-id` and the client secret in the environment variable `{}` of the server",
+                    self.config.token_url, self.config.client_secret_env
+                )
+            } else {
+                format!("OAuth2 token request to `{}` failed", self.config.token_url)
+            }
+        })?;
         let token: TokenResponse = response
             .json()
             .await
@@ -671,10 +690,7 @@ access file on the cluster; {REMOTE_SERVER_DIR_HINT}"
     let (_, worker_record) = record.split();
     let content = serde_json::to_vec_pretty(&worker_record)?;
 
-    let home = ctx
-        .home_directory()
-        .await
-        .context("Cannot determine the home directory on the cluster")?;
+    let home = ctx.home_directory().await?;
     let directory = format!("{home}/{REMOTE_ACCESS_DIR}/{server_uid}");
     ctx.upload_private_file(&directory, ACCESS_FILE_NAME, content)
         .await
@@ -751,10 +767,7 @@ impl QueueHandler for FirecrestHandler {
                 // upload anything. It only checks that the upload location can be found;
                 // the test allocation is canceled right away anyway.
                 (SubmitMode::DryRun, None) => {
-                    let home = ctx
-                        .home_directory()
-                        .await
-                        .context("Cannot determine the home directory on the cluster")?;
+                    let home = ctx.home_directory().await?;
                     format!("{home}/{REMOTE_ACCESS_DIR}/dry-run")
                 }
                 _ => remote_server_dir
