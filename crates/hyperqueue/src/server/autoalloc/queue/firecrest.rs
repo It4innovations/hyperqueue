@@ -831,9 +831,13 @@ impl QueueHandler for FirecrestHandler {
             // stdout/stderr live directly in the remote working directory, which is
             // required to exist; Slurm does not create missing directories for them.
             // These are paths on the target cluster: compose them as strings.
+            // The allocation name is not unique: the allocation counter starts from zero after
+            // a server restart, and several servers can share the remote working directory.
+            // Slurm replaces `%j` with the job id, which keeps the files of different
+            // allocations apart.
             let remote_workdir = ctx.config.remote_workdir.trim_end_matches('/');
-            let stdout = format!("{remote_workdir}/{allocation_name}.stdout");
-            let stderr = format!("{remote_workdir}/{allocation_name}.stderr");
+            let stdout = format!("{remote_workdir}/{allocation_name}.%j.stdout");
+            let stderr = format!("{remote_workdir}/{allocation_name}.%j.stderr");
 
             let script = build_slurm_submit_script(
                 worker_count,

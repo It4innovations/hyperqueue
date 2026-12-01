@@ -10,7 +10,7 @@ use crate::server::autoalloc::config::{
 use crate::server::autoalloc::queue::pbs::PbsHandler;
 use crate::server::autoalloc::queue::slurm::SlurmHandler;
 use crate::server::autoalloc::queue::{AllocationExternalStatus, QueueHandler, SubmitMode};
-use crate::server::autoalloc::service::{AutoAllocMessage, LostWorkerDetails};
+use crate::server::autoalloc::service::{AutoAllocMessage, LostWorkerDetails, PreparedHandler};
 use crate::server::autoalloc::state::{
     AllocationQueue, AllocationQueueState, AllocationState, AutoAllocState, RateLimiter,
     RateLimiterStatus,
@@ -292,6 +292,7 @@ async fn handle_message(
             params,
             queue_id,
             worker_resources,
+            handler,
             response,
         } => {
             log::debug!("Creating queue, params={params:?}");
@@ -302,8 +303,8 @@ async fn handle_message(
                 params,
                 queue_id,
                 worker_resources,
-            )
-            .await;
+                handler,
+            );
             response.respond(result);
             true
         }
@@ -692,29 +693,42 @@ fn create_rate_limiter() -> RateLimiter {
     )
 }
 
-async fn create_queue(
+/// Adds a queue to the autoalloc state.
+///
+/// A new queue comes with a `handler` that was created and prepared by the caller, outside the
+/// autoalloc loop. A queue restored from the journal (`queue_id` is set) comes without it: its
+/// handler is created here and prepared in the background, so that the loop does not wait for
+/// it.
+fn create_queue(
     autoalloc: &mut AutoAllocState,
     events: &EventStreamer,
     server_directory: PathBuf,
     params: QueueParameters,
     queue_id: Option<QueueId>,
     worker_resources: Option<ResourceDescriptor>,
+    handler: Option<PreparedHandler>,
 ) -> anyhow::Result<QueueId> {
     let name = params.name.clone();
-    let handler = create_allocation_handler(&params, name.clone(), server_directory);
+    let handler = match handler {
+        Some(PreparedHandler(handler)) => Ok(handler),
+        None => create_allocation_handler(&params, name.clone(), server_directory),
+    };
     let queue_info = QueueInfo::new(params.clone());
 
     match handler {
         Ok(mut handler) => {
-            if let Err(error) = handler.prepare().await {
-                // When queue_id is provided, then we are restoring journal. The queue is
-                // restored anyway, the handler can still recover before submitting.
-                if queue_id.is_none() {
-                    return Err(anyhow::anyhow!(
-                        "Could not prepare autoalloc queue: {error:#}"
-                    ));
-                }
-                log::error!("Could not prepare restored autoalloc queue: {error:#}");
+            if let Some(queue_id) = queue_id {
+                // The queue is restored even if the preparation fails, the handler can still
+                // recover before submitting. The preparation future does not borrow the
+                // handler, so it can run on its own.
+                let prepare = handler.prepare();
+                tokio::task::spawn_local(async move {
+                    if let Err(error) = prepare.await {
+                        log::error!(
+                            "Could not prepare restored autoalloc queue {queue_id}: {error:#}"
+                        );
+                    }
+                });
             }
 
             let queue = AllocationQueue::new(
@@ -736,7 +750,16 @@ async fn create_queue(
 
             Ok(id)
         }
-        Err(error) => Err(anyhow::anyhow!("Could not create autoalloc queue: {error}")),
+        Err(error) => {
+            if let Some(id) = queue_id {
+                // A queue restored from the journal could not be created, e.g. because a
+                // required environment variable is missing after the restart. Remove it from
+                // the journal, otherwise it would come back after a later restart, next to a
+                // queue that the user has created again in the meantime.
+                events.on_allocation_queue_removed(id);
+            }
+            Err(anyhow::anyhow!("Could not create autoalloc queue: {error}"))
+        }
     }
 }
 
@@ -2243,6 +2266,7 @@ mod tests {
                     params,
                     queue_id: None,
                     worker_resources: None,
+                    handler: None,
                     response: token,
                 },
             )

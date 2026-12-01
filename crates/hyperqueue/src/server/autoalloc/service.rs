@@ -13,7 +13,8 @@ use tako::worker::WorkerConfiguration;
 
 use crate::common::manager::info::{GetManagerInfo, ManagerInfo};
 use crate::common::rpc::{ResponseToken, RpcSender, initiate_request, make_rpc_queue};
-use crate::server::autoalloc::process::autoalloc_process;
+use crate::server::autoalloc::process::{autoalloc_process, create_allocation_handler};
+use crate::server::autoalloc::queue::QueueHandler;
 use crate::server::autoalloc::state::AutoAllocState;
 use crate::server::autoalloc::{Allocation, AllocationId, QueueId, QueueParameters};
 use crate::server::event::streamer::EventStreamer;
@@ -21,6 +22,18 @@ use crate::transfer::messages::QueueData;
 use tako::JobId;
 use tako::resources::ResourceDescriptor;
 
+/// Handler of a new allocation queue that was already prepared (see [`QueueHandler::prepare`]).
+pub struct PreparedHandler(pub Box<dyn QueueHandler>);
+
+impl std::fmt::Debug for PreparedHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PreparedHandler")
+    }
+}
+
+// The messages are infrequent (worker and queue events, client requests), so the size of the
+// largest variants does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum AutoAllocMessage {
     // Events
@@ -39,6 +52,10 @@ pub enum AutoAllocMessage {
         params: QueueParameters,
         queue_id: Option<QueueId>,
         worker_resources: Option<ResourceDescriptor>,
+        /// Handler of a new queue, already created and prepared outside the autoalloc loop.
+        /// It is `None` when the queue is restored from the journal; the handler is then
+        /// created by the autoalloc loop.
+        handler: Option<PreparedHandler>,
         response: ResponseToken<anyhow::Result<QueueId>>,
     },
     RemoveQueue {
@@ -111,12 +128,30 @@ impl AutoAllocService {
         queue_id: Option<QueueId>,
         worker_resources: Option<ResourceDescriptor>,
     ) -> anyhow::Result<QueueId> {
+        // Preparing a new queue can take a long time (e.g. several requests to a remote API),
+        // so it is done here, outside the autoalloc loop, which would otherwise stop handling
+        // all other queues and requests in the meantime. Its errors are reported to the user.
+        // A queue restored from the journal is prepared in the background by the loop instead.
+        let handler = if queue_id.is_none() {
+            let mut handler =
+                create_allocation_handler(&params, params.name.clone(), server_dir.to_path_buf())
+                    .map_err(|error| anyhow::anyhow!("Could not create autoalloc queue: {error}"))?;
+            handler
+                .prepare()
+                .await
+                .map_err(|error| anyhow::anyhow!("Could not prepare autoalloc queue: {error:#}"))?;
+            Some(PreparedHandler(handler))
+        } else {
+            None
+        };
+
         let fut = initiate_request(|token| {
             self.sender.send(AutoAllocMessage::AddQueue {
                 server_directory: server_dir.to_path_buf(),
                 params,
                 queue_id,
                 worker_resources,
+                handler,
                 response: token,
             })
         });

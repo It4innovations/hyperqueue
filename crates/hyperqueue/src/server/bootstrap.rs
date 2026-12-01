@@ -414,7 +414,8 @@ async fn start_server(
             for queue in new_queues {
                 // A queue can fail to restore e.g. when its backend is not available in this
                 // build or its configuration (such as a required environment variable) is
-                // missing after the restart. Skip it and keep restoring the rest.
+                // missing after the restart. Skip it (it is removed from the journal) and keep
+                // restoring the rest.
                 let queue_id = queue.queue_id;
                 if let Err(error) = senders
                     .autoalloc
@@ -427,7 +428,7 @@ async fn start_server(
                     .await
                 {
                     log::error!(
-                        "Could not restore allocation queue {queue_id} from the journal: {error:#}. The queue was not restored; you can re-create it with `hq alloc add`."
+                        "Could not restore allocation queue {queue_id} from the journal: {error:#}. The queue was removed, and allocations that it has already submitted are no longer managed by HyperQueue; you can re-create the queue with `hq alloc add`."
                     );
                 }
             }

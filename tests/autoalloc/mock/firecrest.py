@@ -64,6 +64,8 @@ class MockFirecrest:
         self.directories: Dict[str, str] = {}
         self.files: Dict[str, bytes] = {}
         self.fail_upload = False
+        # When set, `GET /status/systems` waits until the event is set (simulates a slow API)
+        self.systems_gate: Optional[threading.Event] = None
         # Directory path -> uid of its owner (the user by default)
         self.owners: Dict[str, str] = {}
         self.lock = threading.Lock()
@@ -286,6 +288,9 @@ class MockFirecrest:
 
                 if url.path == "/status/systems":
                     self.count("GET /status/systems")
+                    gate = mock.systems_gate
+                    if gate is not None:
+                        gate.wait(timeout=30)
                     if not self.check_auth() or self.injected_fault():
                         return
                     self.reply(200, {"systems": [{"name": "daint", "fileSystems": mock.file_systems}]})
