@@ -18,9 +18,25 @@ use tako::Map;
 use tako::resources::ResourceDescriptor;
 use tako::worker::WorkerConfiguration;
 
+/// Selects the queue of an allocation from the `queues` that have an allocation with its id.
+///
+/// `reported` is the queue reported by the worker of the allocation. Workers of older versions
+/// do not report it; then the queue is selected only if there is a single candidate.
+pub fn select_allocation_queue(queues: &[QueueId], reported: Option<QueueId>) -> Option<QueueId> {
+    match reported {
+        Some(queue_id) => queues.contains(&queue_id).then_some(queue_id),
+        None => match queues {
+            [queue_id] => Some(*queue_id),
+            _ => None,
+        },
+    }
+}
+
 // Main state holder
 pub struct AutoAllocState {
-    allocation_to_queue: Map<AllocationId, QueueId>,
+    /// Queues that have an allocation with the given id. There is usually just one, but queues
+    /// that submit to different clusters (e.g. through FirecREST) can receive the same job id.
+    allocation_to_queue: Map<AllocationId, Vec<QueueId>>,
     queues: Map<QueueId, AllocationQueue>,
     inactive_allocation_directories: VecDeque<AllocationWorkdir>,
     max_kept_directories: usize,
@@ -53,26 +69,61 @@ impl AutoAllocState {
             .remove(&id)
             .unwrap_or_else(|| panic!("Queue {id} not found"));
         for (alloc_id, _) in queue.allocations {
-            assert!(self.allocation_to_queue.remove(&alloc_id).is_some());
+            let queues = self
+                .allocation_to_queue
+                .get_mut(&alloc_id)
+                .expect("Allocation is not mapped to its queue");
+            let index = queues
+                .iter()
+                .position(|queue_id| *queue_id == id)
+                .expect("Allocation is not mapped to its queue");
+            queues.swap_remove(index);
+            if queues.is_empty() {
+                self.allocation_to_queue.remove(&alloc_id);
+            }
         }
     }
 
     pub fn add_allocation(&mut self, allocation: Allocation, queue_id: QueueId) {
-        self.allocation_to_queue
-            .insert(allocation.id.to_string(), queue_id);
+        let queues = self
+            .allocation_to_queue
+            .entry(allocation.id.to_string())
+            .or_default();
+        if !queues.contains(&queue_id) {
+            queues.push(queue_id);
+        }
         self.queues
             .get_mut(&queue_id)
             .expect("Could not find queue")
             .add_allocation(allocation);
     }
 
-    pub fn get_queue_id_by_allocation(&self, allocation_id: &str) -> Option<QueueId> {
-        self.allocation_to_queue.get(allocation_id).copied()
+    /// Finds the queue of an allocation.
+    ///
+    /// `queue_id` is the queue reported by the worker of the allocation, if it is known. Without
+    /// it, the allocation is found only if its id is not used by several queues.
+    pub fn get_queue_id_by_allocation(
+        &self,
+        allocation_id: &str,
+        queue_id: Option<QueueId>,
+    ) -> Option<QueueId> {
+        let queues = self.allocation_to_queue.get(allocation_id)?;
+        let found = select_allocation_queue(queues, queue_id);
+        if found.is_none() && queue_id.is_none() {
+            log::warn!(
+                "Allocation {allocation_id} belongs to several queues ({queues:?}), cannot \
+decide which one without the queue id"
+            );
+        }
+        found
     }
 
+    /// Returns an allocation with the given id. If several queues have an allocation with this
+    /// id, the one of the queue with the lowest id is returned.
     pub fn get_allocation_by_id(&self, allocation_id: &str) -> Option<Allocation> {
         self.allocation_to_queue
             .get(allocation_id)
+            .and_then(|queues| queues.iter().min())
             .and_then(|queue_id| self.queues.get(queue_id))
             .and_then(|queue| queue.allocations.get(allocation_id))
             .cloned()

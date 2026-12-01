@@ -820,6 +820,7 @@ impl QueueHandler for FirecrestHandler {
                 // The allocation is an ordinary Slurm job on the target cluster
                 ManagerType::Slurm,
                 Path::new(&remote_server_dir),
+                queue_id,
                 &params,
             );
             let worker_args = add_start_stop_worker_commands(

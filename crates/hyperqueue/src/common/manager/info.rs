@@ -32,6 +32,12 @@ pub struct ManagerInfo {
     pub time_limit: Option<Duration>,
     /// Maximum number of allowed memory that can be used on the node.
     pub max_memory_mb: Option<u64>,
+    /// Autoalloc queue that submitted the allocation of the worker.
+    ///
+    /// The allocation id alone does not identify the allocation: queues that submit to
+    /// different clusters (e.g. through FirecREST) can receive the same job id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_id: Option<u32>,
 }
 
 pub trait GetManagerInfo {

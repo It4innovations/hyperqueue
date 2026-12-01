@@ -840,7 +840,7 @@ fn get_data_from_worker<'a>(
 ) -> Option<(&'a mut AllocationQueue, QueueId, AllocationId)> {
     let allocation_id = &manager_info.allocation_id;
     state
-        .get_queue_id_by_allocation(allocation_id)
+        .get_queue_id_by_allocation(allocation_id, manager_info.queue_id)
         .and_then(|queue_id| {
             state
                 .get_queue_mut(queue_id)
@@ -1731,6 +1731,69 @@ mod tests {
         .await;
     }
 
+    /// Queues that submit to different clusters (e.g. through FirecREST) can receive the same
+    /// job id. Creates two such queues and returns their ids and the shared allocation id.
+    async fn create_queues_with_same_allocation_id(
+        ctx: &mut TestCtx,
+    ) -> (QueueId, QueueId, AllocationId) {
+        let builder = || QueueBuilder::default().backlog(1).max_workers_per_alloc(1);
+        let q1 = ctx.add_queue(always_queued_handler(), builder()).await;
+        let q2 = ctx.add_queue(always_queued_handler(), builder()).await;
+        // With known worker resources, both queues submit an allocation right away
+        ctx.assign_worker_resource(q1, WorkerConfigBuilder::default());
+        ctx.assign_worker_resource(q2, WorkerConfigBuilder::default());
+
+        let rq_id = ctx.default_rq_id();
+        ctx.create_simple_tasks(100, rq_id).await;
+        ctx.try_submit().await;
+
+        let id = ctx.get_allocations(q1)[0].id.clone();
+        assert_eq!(ctx.get_allocations(q2)[0].id, id);
+        (q1, q2, id)
+    }
+
+    #[tokio::test]
+    async fn worker_matched_by_queue_when_allocation_ids_collide() {
+        run_test(async |mut ctx: TestCtx| {
+            let (q1, q2, id) = create_queues_with_same_allocation_id(&mut ctx).await;
+
+            let info = ManagerInfo {
+                queue_id: Some(q2),
+                ..ManagerInfo::from(id.as_str())
+            };
+            let worker = ctx.start_worker(WorkerConfigBuilder::default(), info).await;
+
+            ctx.check_running_workers(&ctx.get_allocations(q2)[0], vec![worker]);
+            assert!(!ctx.get_allocations(q1)[0].is_running());
+
+            // Removing the queues does not lose track of the other queue's allocation
+            ctx.state.remove_queue(q2);
+            assert_eq!(
+                ctx.state.get_queue_id_by_allocation(&id, Some(q1)),
+                Some(q1)
+            );
+            assert_eq!(ctx.state.get_queue_id_by_allocation(&id, None), Some(q1));
+            ctx.state.remove_queue(q1);
+            assert_eq!(ctx.state.get_queue_id_by_allocation(&id, None), None);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn worker_without_queue_is_not_matched_when_allocation_ids_collide() {
+        run_test(async |mut ctx: TestCtx| {
+            let (q1, q2, id) = create_queues_with_same_allocation_id(&mut ctx).await;
+
+            // A worker that does not report its queue (e.g. from an older version) cannot be
+            // matched with either of the allocations
+            ctx.start_worker(WorkerConfigBuilder::default(), id.as_str())
+                .await;
+            assert!(!ctx.get_allocations(q1)[0].is_running());
+            assert!(!ctx.get_allocations(q2)[0].is_running());
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn start_allocation_when_worker_connects() {
         run_test(async |mut ctx: TestCtx| {
@@ -2470,6 +2533,7 @@ mod tests {
                 allocation_id: value.to_string(),
                 time_limit: None,
                 max_memory_mb: None,
+                queue_id: None,
             }
         }
     }

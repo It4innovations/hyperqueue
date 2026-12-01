@@ -134,6 +134,7 @@ pub fn build_worker_args(
     hq_path: &Path,
     manager: ManagerType,
     server_dir: &Path,
+    queue_id: QueueId,
     params: &QueueParameters,
 ) -> String {
     let manager = match manager {
@@ -160,7 +161,7 @@ pub fn build_worker_args(
         .unwrap_or_default();
 
     let mut args = format!(
-        "{env}{wrap_cmd}{hq} worker start --idle-timeout \"{idle_timeout}\" --manager \"{manager}\" --server-dir \"{server_dir}\"",
+        "{env}{wrap_cmd}{hq} worker start --idle-timeout \"{idle_timeout}\" --manager \"{manager}\" --server-dir \"{server_dir}\" --autoalloc-queue {queue_id}",
         hq = hq_path.display(),
         server_dir = server_dir.display()
     );
