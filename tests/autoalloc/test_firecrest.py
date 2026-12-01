@@ -1,5 +1,6 @@
 import json
 import os
+import threading
 from typing import List, Optional
 
 import pytest
@@ -103,8 +104,8 @@ def test_firecrest_submit_script(hq_env: HqEnv):
         assert extract_script_args(script, "#SBATCH") == [
             "--nodes=1",
             "--job-name=hq-1-1",
-            f"--output={REMOTE_WORKDIR}/hq-1-1.stdout",
-            f"--error={REMOTE_WORKDIR}/hq-1-1.stderr",
+            f"--output={REMOTE_WORKDIR}/hq-1-1.%j.stdout",
+            f"--error={REMOTE_WORKDIR}/hq-1-1.%j.stderr",
             "--time=00:03:00",
             "--account=foo --partition=bar",
         ]
@@ -336,6 +337,23 @@ def test_firecrest_journal_restore_missing_secret(hq_env: HqEnv, tmp_path):
         table = hq_env.command(["alloc", "list"], as_table=True)
         assert len(table) == 0
 
+        hq_env.stop_server()
+
+        # The skipped queue was removed from the journal, so it does not come back once the
+        # secret is available again
+        start_server(hq_env, args=["--journal", journal_path])
+        table = hq_env.command(["alloc", "list"], as_table=True)
+        assert len(table) == 0
+
+        # The user re-creates the queue, as the server log suggests; after a restart, there
+        # is still only the re-created queue
+        add_queue(hq_env, mock)
+        hq_env.stop_server()
+        start_server(hq_env, args=["--journal", journal_path])
+        table = hq_env.command(["alloc", "list"], as_table=True)
+        assert len(table) == 1
+        table.check_columns_value(["ID", "Manager"], 0, ["2", "FirecREST"])
+
 
 def test_firecrest_secret_not_persisted(hq_env: HqEnv, tmp_path):
     journal_path = os.path.join(tmp_path, "journal")
@@ -531,6 +549,28 @@ def test_firecrest_remote_server_dir_validation(hq_env: HqEnv, server_dir: str):
             add_queue(hq_env, mock, remote_server_dir=server_dir)
         assert "`--remote-server-dir`" in str(error.value)
         assert mock.counter("POST /token") == 0
+
+
+def test_firecrest_slow_prepare_does_not_block_autoalloc(hq_env: HqEnv):
+    with MockFirecrest() as mock:
+        start_server(hq_env)
+        mock.systems_gate = threading.Event()
+        try:
+            # The queue preparation (the home directory lookup and the access file upload)
+            # gets stuck on the first API request
+            args = ["alloc", "add", "firecrest", "--no-dry-run"] + firecrest_queue_args(mock, remote_server_dir=None)
+            add = hq_env.command(args, wait=False)
+            wait_until(lambda: mock.counter("GET /status/systems") == 1)
+
+            # Meanwhile, the autoalloc service keeps answering other requests
+            list_queues = hq_env.command(["alloc", "list"], wait=False)
+            assert list_queues.wait(timeout=5) == 0
+        finally:
+            mock.systems_gate.set()
+
+        assert add.wait(timeout=10) == 0
+        table = hq_env.command(["alloc", "list"], as_table=True)
+        assert len(table) == 1
 
 
 def test_firecrest_dry_run_without_server_dir(hq_env: HqEnv):

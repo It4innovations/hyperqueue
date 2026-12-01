@@ -259,6 +259,10 @@ pub trait QueueHandler {
     /// Prepare everything that the allocations of this queue need, before the first
     /// allocation is submitted (e.g. files on a remote cluster).
     /// Called when the queue is created or restored from the journal.
+    ///
+    /// It does not run in the autoalloc loop: a new queue is prepared before it is added to
+    /// the loop, and a restored queue is prepared in the background, possibly concurrently with
+    /// the first submission. The returned future therefore must not borrow the handler.
     fn prepare(&mut self) -> Pin<Box<dyn Future<Output = AutoAllocResult<()>>>> {
         Box::pin(async { Ok(()) })
     }

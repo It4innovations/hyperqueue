@@ -330,7 +330,8 @@ passed to `sbatch` via `#SBATCH` directives, workers detect the Slurm environmen
   (`HQ_FIRECREST_CLIENT_SECRET` by default). The variable has to be set **in the environment of the server**. Only the
   variable name is stored in the queue configuration and in the journal; the secret itself is never persisted. This
   also means that when you restore a server from a [journal](server.md#resuming-stoppedcrashed-server), the variable
-  has to be set again, otherwise the queue will not be restored.
+  has to be set again, otherwise the queue will not be restored. Such a queue is removed (also from the journal), so
+  you will have to re-create it with `hq alloc add`.
 
 Because the server cannot assume anything about the cluster's filesystem, you also have to provide cluster-side paths
 (they are used verbatim on the cluster and are not interpreted by the server):
@@ -341,8 +342,9 @@ Because the server cannot assume anything about the cluster's filesystem, you al
 - **`--remote-server-dir`** (optional): directory **on the cluster** containing the worker access file (`access.json`),
   which tells the workers where the server runs and provides authentication keys. If it is not set, the server uploads
   the access file itself, see [below](#worker-access-file).
-- **`--remote-workdir`**: directory **on the cluster** used as the working directory of the allocations (stdout/stderr
-  of the allocations are placed there). It has to exist before the first allocation starts. Unlike `--remote-hq-path`,
+- **`--remote-workdir`**: directory **on the cluster** used as the working directory of the allocations. The
+  stdout/stderr of each allocation are placed there as `<allocation-name>.<slurm-job-id>.stdout` (`.stderr`). It has
+  to exist before the first allocation starts. Unlike `--remote-hq-path`,
   it is **not** expanded by a shell (it is passed to FirecREST and to `#SBATCH --output/--error` as is), so it has to
   be an absolute path without environment variables, e.g. `/users/<user>/hq-alloc` rather than `$HOME/hq-alloc`. It
   also cannot contain whitespace or `%`, because it is used in `#SBATCH` directives.
