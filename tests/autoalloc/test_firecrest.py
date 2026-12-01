@@ -260,6 +260,55 @@ def test_firecrest_cancel_on_queue_remove(hq_env: HqEnv):
         wait_until(lambda: mock.jobs["1"]["state"] == "CANCELLED")
 
 
+@pytest.mark.parametrize(
+    "slurm_error",
+    [
+        "scancel: error: Kill job error on job id 1: Job/step already completing or completed",
+        "scancel: error: Kill job error on job id 1: Invalid job id specified",
+    ],
+)
+def test_firecrest_cancel_of_ended_job_is_not_an_error(hq_env: HqEnv, slurm_error: str):
+    with MockFirecrest() as mock:
+        start_server(hq_env)
+        prepare_tasks(hq_env)
+
+        add_queue(hq_env, mock)
+        wait_for_alloc(hq_env, "QUEUED", "1")
+
+        # This is how FirecREST at CSCS reports `scancel` of a job that is already completing
+        mock.fail_next_cancel_request(
+            500,
+            payload={
+                "errorType": "error",
+                "message": f"Unexpected Slurm command response. exit_status:0 std_err:{slurm_error}\n",
+            },
+        )
+        remove_queue(hq_env, 1, force=True)
+
+        server_log = hq_env.work_path / "server.out"
+        wait_until(lambda: "Allocation 1 was removed" in server_log.read_text())
+        assert "Failed to remove allocation" not in server_log.read_text()
+        # The cancellation got the injected error
+        assert mock.fail_cancel == []
+        assert mock.deleted_jobs == []
+
+
+def test_firecrest_cancel_failure_is_reported(hq_env: HqEnv):
+    with MockFirecrest() as mock:
+        start_server(hq_env)
+        prepare_tasks(hq_env)
+
+        add_queue(hq_env, mock)
+        wait_for_alloc(hq_env, "QUEUED", "1")
+
+        mock.fail_next_cancel_request(500, payload={"message": "scancel: error: Access/permission denied"})
+        remove_queue(hq_env, 1, force=True)
+
+        server_log = hq_env.work_path / "server.out"
+        wait_until(lambda: "Failed to remove allocation 1" in server_log.read_text())
+        assert "Access/permission denied" in server_log.read_text()
+
+
 def test_firecrest_status_queries_are_batched(hq_env: HqEnv):
     with MockFirecrest() as mock:
         start_server(hq_env)
