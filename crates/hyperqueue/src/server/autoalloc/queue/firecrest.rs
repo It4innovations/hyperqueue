@@ -223,14 +223,16 @@ impl FirecrestContext {
                     self.config.token_url
                 )
             })?;
-        // Keycloak answers invalid client credentials with 401, other servers with 400
-        // (RFC 6749 §5.2 `invalid_client`)
-        let rejected = matches!(
-            response.status(),
-            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::BAD_REQUEST
-        );
-        let response = check_response(response).await.with_context(|| {
-            if rejected {
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            // Keycloak answers invalid client credentials with 401, other servers with 400
+            // and the `invalid_client` error (RFC 6749 §5.2). Other 400 errors (e.g.
+            // `unsupported_grant_type`) are not caused by the credentials.
+            let rejected = status == reqwest::StatusCode::UNAUTHORIZED
+                || (status == reqwest::StatusCode::BAD_REQUEST
+                    && (body.contains("invalid_client") || body.contains("unauthorized_client")));
+            let message = if rejected {
                 format!(
                     "The OAuth2 token endpoint `{}` rejected the FirecREST client credentials; \
 check `--client-id` and the client secret in the environment variable `{}` of the server",
@@ -238,8 +240,9 @@ check `--client-id` and the client secret in the environment variable `{}` of th
                 )
             } else {
                 format!("OAuth2 token request to `{}` failed", self.config.token_url)
-            }
-        })?;
+            };
+            return Err(response_error(status, &body).context(message));
+        }
         let token: TokenResponse = response
             .json()
             .await
@@ -603,7 +606,32 @@ async fn check_response(response: reqwest::Response) -> AutoAllocResult<reqwest:
         Ok(response)
     } else {
         let body = response.text().await.unwrap_or_default();
-        Err(anyhow::anyhow!("HTTP status {status}: {}", body.trim()))
+        Err(response_error(status, &body))
+    }
+}
+
+/// Maximum number of characters of an error response body that are put into an error
+/// message (a gateway can answer with a whole HTML page).
+const MAX_ERROR_BODY_CHARS: usize = 1000;
+
+/// WSO2 API Manager (used e.g. by the CSCS API gateway) error code for a request whose
+/// OAuth2 client application is not subscribed to the API.
+const API_SUBSCRIPTION_ERROR_CODE: &str = "900908";
+
+/// Creates an error describing an unsuccessful HTTP response.
+fn response_error(status: reqwest::StatusCode, body: &str) -> anyhow::Error {
+    let body = body.trim();
+    let error = match body.char_indices().nth(MAX_ERROR_BODY_CHARS) {
+        Some((end, _)) => anyhow::anyhow!("HTTP status {status}: {}... (truncated)", &body[..end]),
+        None => anyhow::anyhow!("HTTP status {status}: {body}"),
+    };
+    if status == reqwest::StatusCode::FORBIDDEN && body.contains(API_SUBSCRIPTION_ERROR_CODE) {
+        error.context(
+            "The API gateway rejected the request because the OAuth2 client application is not \
+subscribed to the FirecREST API; subscribe it to the API",
+        )
+    } else {
+        error
     }
 }
 
@@ -714,6 +742,7 @@ impl FirecrestHandler {
         name: Option<String>,
         config: FirecrestQueueParams,
     ) -> anyhow::Result<Self> {
+        config.validate()?;
         let client_secret = std::env::var(&config.client_secret_env).map_err(|_| {
             anyhow::anyhow!(
                 "The environment variable `{}` with the FirecREST client secret is not set \
@@ -886,6 +915,32 @@ impl QueueHandler for FirecrestHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_error_truncates_long_body() {
+        let body = "é".repeat(MAX_ERROR_BODY_CHARS + 10);
+        let message = response_error(reqwest::StatusCode::BAD_GATEWAY, &body).to_string();
+        assert!(message.ends_with("... (truncated)"));
+        assert_eq!(message.matches('é').count(), MAX_ERROR_BODY_CHARS);
+
+        let message = response_error(reqwest::StatusCode::BAD_GATEWAY, " short \n").to_string();
+        assert_eq!(message, "HTTP status 502 Bad Gateway: short");
+    }
+
+    #[test]
+    fn response_error_explains_missing_api_subscription() {
+        let body = r#"{"code":"900908","message":"Resource forbidden ","description":"User is NOT authorized to access the Resource. API Subscription validation failed."}"#;
+        let error = response_error(reqwest::StatusCode::FORBIDDEN, body);
+        assert!(
+            error
+                .to_string()
+                .contains("not subscribed to the FirecREST API")
+        );
+        assert!(format!("{error:#}").contains("HTTP status 403 Forbidden"));
+
+        let error = response_error(reqwest::StatusCode::FORBIDDEN, r#"{"message":"denied"}"#);
+        assert!(!error.to_string().contains("subscribed"));
+    }
 
     #[test]
     fn form_urlencode_client_credentials() {
