@@ -113,6 +113,8 @@ def test_firecrest_submit_script(hq_env: HqEnv):
         assert f"{REMOTE_HQ_PATH} worker start" in worker_command
         assert '--manager "slurm"' in worker_command
         assert f'--server-dir "{REMOTE_SERVER_DIR}"' in worker_command
+        # The worker reports its queue, because job ids of different clusters can collide
+        assert "--autoalloc-queue 1" in worker_command
 
         # With an explicit server directory, the access file is not uploaded
         assert mock.counter("POST /filesystem/ops/upload") == 0

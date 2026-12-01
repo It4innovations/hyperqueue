@@ -277,6 +277,13 @@ pub struct WorkerStartOpts {
     #[arg(long, default_value_t = ManagerOpts::Detect, value_enum)]
     pub manager: ManagerOpts,
 
+    /// Autoalloc queue that submitted the allocation of this worker
+    ///
+    /// It is set by the allocation scripts of automatic allocation, so that the server can
+    /// match the worker with its allocation.
+    #[arg(long, hide = true)]
+    pub autoalloc_queue: Option<u32>,
+
     /// Overwrites worker hostname
     #[arg(long)]
     pub hostname: Option<String>,
@@ -346,6 +353,7 @@ fn gather_configuration(opts: WorkerStartOpts) -> anyhow::Result<WorkerConfigura
             },
         time_limit,
         manager,
+        autoalloc_queue,
         hostname,
         on_server_lost,
         work_dir,
@@ -400,7 +408,10 @@ fn gather_configuration(opts: WorkerStartOpts) -> anyhow::Result<WorkerConfigura
         cpus.kind = prune_hyper_threading(&cpus.kind)?;
     }
 
-    let manager_info = gather_manager_info(manager)?;
+    let mut manager_info = gather_manager_info(manager)?;
+    if let Some(info) = &mut manager_info {
+        info.queue_id = autoalloc_queue;
+    }
 
     let mut gpu_families =
         detect_additional_resources(&mut resources, &detect_resources, manager_info.as_ref())?;

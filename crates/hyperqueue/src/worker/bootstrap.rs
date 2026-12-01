@@ -165,6 +165,7 @@ pub fn try_get_pbs_info() -> anyhow::Result<ManagerInfo> {
         allocation_id: manager_job_id,
         time_limit,
         max_memory_mb: None,
+        queue_id: None,
     })
 }
 
@@ -196,5 +197,6 @@ pub fn try_get_slurm_info() -> anyhow::Result<ManagerInfo> {
         allocation_id: manager_job_id,
         time_limit,
         max_memory_mb,
+        queue_id: None,
     })
 }

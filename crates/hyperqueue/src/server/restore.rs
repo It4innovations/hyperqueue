@@ -1,6 +1,6 @@
 use crate::common::error::HqError;
 use crate::common::manager::info::GetManagerInfo;
-use crate::server::autoalloc::{AllocationId, QueueId, QueueParameters};
+use crate::server::autoalloc::{AllocationId, QueueId, QueueParameters, select_allocation_queue};
 use crate::server::client::{submit_job_desc, validate_submit};
 use crate::server::event::journal::JournalReader;
 use crate::server::event::payload::EventPayload;
@@ -149,7 +149,9 @@ pub(crate) struct StateRestorer {
     max_job_id: <JobId as ItemId>::IdType,
     max_worker_id: <WorkerId as ItemId>::IdType,
     queue_to_worker_resources: Map<QueueId, ResourceDescriptor>,
-    allocation_to_queue_id: Map<AllocationId, QueueId>,
+    /// Queues that have submitted an allocation with the given id (see
+    /// [`crate::server::autoalloc::AutoAllocState`] for why there can be several).
+    allocation_to_queue_id: Map<AllocationId, Vec<QueueId>>,
     truncate_size: Option<u64>,
     queues: Map<QueueId, Box<QueueParameters>>,
     max_queue_id: QueueId,
@@ -227,10 +229,11 @@ impl StateRestorer {
                     // in the log *after* the corresponding allocation has been submitted from a
                     // queue.
                     if let Some(info) = config.get_manager_info()
-                        && let Some(queue_id) = self.allocation_to_queue_id.get(&info.allocation_id)
+                        && let Some(queues) = self.allocation_to_queue_id.get(&info.allocation_id)
+                        && let Some(queue_id) = select_allocation_queue(queues, info.queue_id)
                     {
                         self.queue_to_worker_resources
-                            .insert(*queue_id, config.resources);
+                            .insert(queue_id, config.resources);
                     }
                 }
                 EventPayload::WorkerLost(worker_id, reason) => {
@@ -424,7 +427,13 @@ impl StateRestorer {
                     queue_id,
                     ..
                 } => {
-                    self.allocation_to_queue_id.insert(allocation_id, queue_id);
+                    let queues = self
+                        .allocation_to_queue_id
+                        .entry(allocation_id)
+                        .or_default();
+                    if !queues.contains(&queue_id) {
+                        queues.push(queue_id);
+                    }
                 }
                 EventPayload::AllocationStarted(_, _) => {}
                 EventPayload::AllocationFinished(_, _) => {}

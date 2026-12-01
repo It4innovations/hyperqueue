@@ -15,7 +15,7 @@ pub type AutoAllocResult<T> = anyhow::Result<T>;
 pub use process::try_submit_allocation;
 pub use queue::{FirecrestQueueParams, QueueInfo, QueueParameters};
 pub use service::{AutoAllocService, LostWorkerDetails, create_autoalloc_service};
-pub use state::{Allocation, AllocationId, AllocationState, QueueId};
+pub use state::{Allocation, AllocationId, AllocationState, QueueId, select_allocation_queue};
 
 #[cfg(test)]
 pub use service::tests::test_alloc_service;

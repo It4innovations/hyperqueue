@@ -161,7 +161,7 @@ def test_pbs_multinode_allocation(hq_env: HqEnv):
             commands = normalize_output(hq_env, "pbs", extract_script_commands(f.read()))
             assert commands == snapshot(
                 "pbsdsh -- bash -l -c 'RUST_LOG=tako=trace,hyperqueue=trace <hq-binary> worker start --idle-timeout"
-                ' "5m" --manager "<manager>" --server-dir "<server-dir>/001" --on-server-lost "finish-running"'
+                ' "5m" --manager "<manager>" --server-dir "<server-dir>/001" --autoalloc-queue 1 --on-server-lost "finish-running"'
                 ' --time-limit "1h"\''
             )
 
@@ -179,7 +179,7 @@ def test_slurm_multinode_allocation(hq_env: HqEnv):
             commands = normalize_output(hq_env, "slurm", extract_script_commands(f.read()))
             assert commands == snapshot(
                 "srun --overlap --ntasks=2 --nodes=2 bash -c 'RUST_LOG=tako=trace,hyperqueue=trace <hq-binary> worker"
-                ' start --idle-timeout "5m" --manager "<manager>" --server-dir "<server-dir>/001" --on-server-lost'
+                ' start --idle-timeout "5m" --manager "<manager>" --server-dir "<server-dir>/001" --autoalloc-queue 1 --on-server-lost'
                 ' "finish-running" --time-limit "1h"\''
             )
 
@@ -203,7 +203,7 @@ def test_slurm_multinode_start_stop_cmd(hq_env: HqEnv):
         assert normalize_output(hq_env, "slurm", get_exec_line(script)) == snapshot(
             "srun --overlap --ntasks=2 --nodes=2 bash -c 'echo '\\''init'\\'' && init.sh &&"
             ' RUST_LOG=tako=trace,hyperqueue=trace <hq-binary> worker start --idle-timeout "5m" --manager'
-            ' "<manager>" --server-dir "<server-dir>/001" --on-server-lost "finish-running" --time-limit "1h";'
+            ' "<manager>" --server-dir "<server-dir>/001" --autoalloc-queue 1 --on-server-lost "finish-running" --time-limit "1h";'
             " unload.sh'"
         )
 
@@ -226,7 +226,7 @@ def test_worker_launch_cmd(hq_env: HqEnv, flavor: ManagerFlavor):
         assert normalize_output(hq_env, flavor.manager_type(), get_exec_line(script)) == (
             f"srun --external-launcher --ntasks-per-node=1 {shell} -c '"
             'RUST_LOG=tako=trace,hyperqueue=trace <hq-binary> worker start --idle-timeout "5m" --manager'
-            ' "<manager>" --server-dir "<server-dir>/001" --on-server-lost "finish-running" --time-limit "1h"\''
+            ' "<manager>" --server-dir "<server-dir>/001" --autoalloc-queue 1 --on-server-lost "finish-running" --time-limit "1h"\''
         )
 
 
@@ -539,7 +539,7 @@ def test_pass_cpu_and_resources_to_worker(hq_env: HqEnv, flavor: ManagerFlavor):
         script = manager.get_script_path()
         line = parse_exec_line(script)
         assert normalize_output(hq_env, flavor.manager_type(), line.cmd) == snapshot(
-            '<hq-binary> worker start --idle-timeout "5m" --manager "<manager>" --server-dir "<server-dir>/001" --cpus'
+            '<hq-binary> worker start --idle-timeout "5m" --manager "<manager>" --server-dir "<server-dir>/001" --autoalloc-queue 1 --cpus'
             ' "2x8" --resource "x=sum(100)" --resource "y=range(1-4)" --resource "z=[1,2,4]" --no-hyper-threading'
             ' --detect-resources cpus,mem --min-utilization 0.2 --on-server-lost "finish-running" --time-limit "1h"'
         )
@@ -583,7 +583,7 @@ def test_pass_idle_timeout_to_worker(hq_env: HqEnv, flavor: ManagerFlavor):
         script_path = manager.get_script_path()
         line = parse_exec_line(script_path)
         assert normalize_output(hq_env, flavor.manager_type(), line.cmd) == snapshot(
-            '<hq-binary> worker start --idle-timeout "30m" --manager "<manager>" --server-dir "<server-dir>/001"'
+            '<hq-binary> worker start --idle-timeout "30m" --manager "<manager>" --server-dir "<server-dir>/001" --autoalloc-queue 1'
             ' --on-server-lost "finish-running" --time-limit "1h"'
         )
 
@@ -604,7 +604,7 @@ def test_pass_on_server_lost(hq_env: HqEnv, flavor: ManagerFlavor):
         script_path = manager.get_script_path()
         line = parse_exec_line(script_path)
         assert normalize_output(hq_env, flavor.manager_type(), line.cmd) == snapshot(
-            '<hq-binary> worker start --idle-timeout "5m" --manager "<manager>" --server-dir "<server-dir>/001"'
+            '<hq-binary> worker start --idle-timeout "5m" --manager "<manager>" --server-dir "<server-dir>/001" --autoalloc-queue 1'
             ' --on-server-lost "stop" --time-limit "1h"'
         )
 
@@ -621,7 +621,7 @@ def test_pass_worker_time_limit(hq_env: HqEnv, flavor: ManagerFlavor):
         script_path = manager.get_script_path()
         line = parse_exec_line(script_path)
         assert normalize_output(hq_env, flavor.manager_type(), line.cmd) == snapshot(
-            '<hq-binary> worker start --idle-timeout "5m" --manager "<manager>" --server-dir "<server-dir>/001"'
+            '<hq-binary> worker start --idle-timeout "5m" --manager "<manager>" --server-dir "<server-dir>/001" --autoalloc-queue 1'
             ' --on-server-lost "finish-running" --time-limit "30m"'
         )
 
@@ -644,7 +644,7 @@ def test_start_stop_cmd(hq_env: HqEnv, flavor: ManagerFlavor):
         script = manager.get_script_path()
         assert normalize_output(hq_env, flavor.manager_type(), get_exec_line(script)) == snapshot(
             'init.sh && RUST_LOG=tako=trace,hyperqueue=trace <hq-binary> worker start --idle-timeout "5m" --manager'
-            ' "<manager>" --server-dir "<server-dir>/001" --on-server-lost "finish-running" --time-limit "1h";'
+            ' "<manager>" --server-dir "<server-dir>/001" --autoalloc-queue 1 --on-server-lost "finish-running" --time-limit "1h";'
             " unload.sh"
         )
 
@@ -705,5 +705,5 @@ def test_worker_wrap_cmd(hq_env: HqEnv, flavor: ManagerFlavor):
         script = manager.get_script_path()
         assert normalize_output(hq_env, flavor.manager_type(), get_exec_line(script)) == snapshot(
             'RUST_LOG=tako=trace,hyperqueue=trace podman run myimage <hq-binary> worker start --idle-timeout "5m" --manager'
-            ' "<manager>" --server-dir "<server-dir>/001" --on-server-lost "finish-running" --time-limit "1h"'
+            ' "<manager>" --server-dir "<server-dir>/001" --autoalloc-queue 1 --on-server-lost "finish-running" --time-limit "1h"'
         )
