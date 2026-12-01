@@ -23,6 +23,9 @@ Mocked endpoints (response shapes follow the firecrest-v2 sources):
 The remote filesystem is simulated by the `directories` (path -> mode) and `files`
 (path -> content) dictionaries. Like the real API, filesystem operations reject
 relative paths.
+
+Every API request needs a bearer token, either issued by the token endpoint or added to
+`user_tokens` by the test (a personal access token that the user provides in a file).
 """
 
 import base64
@@ -36,7 +39,7 @@ import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, unquote_plus, urlsplit
 
 
@@ -58,6 +61,11 @@ class MockFirecrest:
         self.fail_cancel: List[Tuple[int, Optional[dict]]] = []
         # Token lifetime in seconds; None omits `expires_in` from the token response
         self.token_expires_in: Optional[int] = 300
+        # Tokens that were not issued by the token endpoint, but are accepted by the API
+        # (e.g. personal access tokens provided in a file)
+        self.user_tokens: Set[str] = set()
+        # Bearer tokens of the authenticated API requests, in order
+        self.bearer_tokens: List[str] = []
 
         # Simulated user and remote filesystem
         self.user_name = "testuser"
@@ -150,10 +158,16 @@ class MockFirecrest:
 
             def check_auth(self) -> bool:
                 auth = self.headers.get("Authorization", "")
-                if not auth.startswith("Bearer mock-token-"):
+                token = auth.removeprefix("Bearer ")
+                with mock.lock:
+                    valid = auth.startswith("Bearer ") and (
+                        token.startswith("mock-token-") or token in mock.user_tokens
+                    )
+                    if valid:
+                        mock.bearer_tokens.append(token)
+                if not valid:
                     self.reply(401, {"message": "missing or invalid bearer token"})
-                    return False
-                return True
+                return valid
 
             def injected_fault(self) -> bool:
                 with mock.lock:

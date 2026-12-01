@@ -9,15 +9,18 @@ use crate::common::manager::info::ManagerType;
 use crate::common::utils::time::parse_hms_or_human_time;
 use crate::rpc_call;
 use crate::server::autoalloc::{
-    Allocation, AllocationId, AllocationState, FirecrestQueueParams, QueueId, QueueParameters,
+    Allocation, AllocationId, AllocationState, FirecrestAuth, FirecrestQueueParams, QueueId,
+    QueueParameters,
 };
 use crate::server::bootstrap::get_client_session;
 use crate::transfer::connection::ClientSession;
 use crate::transfer::messages::{
     AutoAllocRequest, AutoAllocResponse, FromClientMessage, QueueCreateResponse, ToClientMessage,
 };
-use clap::Parser;
+use anyhow::Context;
+use clap::{ArgGroup, Parser};
 use humantime::format_duration;
+use std::path::PathBuf;
 use tako::resources::{CPU_RESOURCE_NAME, ResourceDescriptor, ResourceDescriptorItem};
 
 #[derive(Parser)]
@@ -83,10 +86,15 @@ enum AddQueueCommand {
     /// Create a SLURM allocation queue
     Slurm(SharedQueueOpts),
     /// Create an allocation queue submitting Slurm jobs through a FirecREST API
-    Firecrest(FirecrestQueueOpts),
+    Firecrest(Box<FirecrestQueueOpts>),
 }
 
 #[derive(Parser)]
+#[command(group(
+    ArgGroup::new("auth")
+        .required(true)
+        .args(["client_id", "access_token_file"])
+))]
 struct FirecrestQueueOpts {
     /// Base URL of the FirecREST API
     ///
@@ -99,19 +107,38 @@ struct FirecrestQueueOpts {
     system: String,
 
     /// URL of the OAuth2 token endpoint used for the client credentials grant
-    #[arg(long)]
-    token_url: String,
+    ///
+    /// Required together with `--client-id`.
+    #[arg(long, requires = "client_id")]
+    token_url: Option<String>,
 
     /// OAuth2 client ID
-    #[arg(long)]
-    client_id: String,
+    ///
+    /// Required together with `--token-url`. Either the client credentials or
+    /// `--access-token-file` have to be used.
+    #[arg(long, requires = "token_url")]
+    client_id: Option<String>,
 
     /// Name of an environment variable that holds the OAuth2 client secret
     ///
     /// The variable is read in the environment of the **server**, at the time the queue
     /// is created or restored. The secret itself is never stored by HyperQueue.
-    #[arg(long, default_value = "HQ_FIRECREST_CLIENT_SECRET")]
+    #[arg(
+        long,
+        default_value = "HQ_FIRECREST_CLIENT_SECRET",
+        conflicts_with = "access_token_file"
+    )]
     client_secret_env: String,
+
+    /// Path to a file that contains a JWT access token for the FirecREST API
+    ///
+    /// Use it instead of the client credentials when you obtain the token by other means,
+    /// e.g. a personal access token from a web portal. The path refers to the machine where
+    /// the **server** runs. The server reads the file whenever it needs a token, so an
+    /// expiring token can be replaced by overwriting the file. The token itself is never
+    /// stored by HyperQueue.
+    #[arg(long, value_hint = clap::ValueHint::FilePath, conflicts_with_all = ["token_url", "client_id"])]
+    access_token_file: Option<PathBuf>,
 
     /// Path to the `hq` binary on the target cluster
     ///
@@ -264,7 +291,7 @@ enum DryRunCommand {
     /// Try to create a SLURM allocation
     Slurm(SharedQueueOpts),
     /// Try to create a Slurm allocation through a FirecREST API
-    Firecrest(FirecrestQueueOpts),
+    Firecrest(Box<FirecrestQueueOpts>),
 }
 
 #[derive(Parser)]
@@ -505,19 +532,34 @@ fn firecrest_args_to_params(opts: FirecrestQueueOpts) -> anyhow::Result<QueuePar
         token_url,
         client_id,
         client_secret_env,
+        access_token_file,
         remote_hq_path,
         remote_server_dir,
         remote_workdir,
         shared,
     } = opts;
 
+    let auth = match (token_url, client_id, access_token_file) {
+        (Some(token_url), Some(client_id), None) => FirecrestAuth::ClientCredentials {
+            token_url,
+            client_id,
+            client_secret_env,
+        },
+        // The server may run in a different working directory than this client
+        (None, None, Some(path)) => FirecrestAuth::AccessTokenFile {
+            path: std::path::absolute(&path).with_context(|| {
+                format!("Cannot resolve the path of the access token file {path:?}")
+            })?,
+        },
+        // Ruled out by the argument group and constraints of the options
+        _ => unreachable!("invalid combination of FirecREST authentication options"),
+    };
+
     let mut params = args_to_params(ManagerType::Firecrest, shared)?;
     let firecrest = FirecrestQueueParams {
         api_url,
         system,
-        token_url,
-        client_id,
-        client_secret_env,
+        auth,
         remote_hq_path,
         remote_server_dir,
         remote_workdir,
@@ -555,7 +597,7 @@ async fn dry_run_command(mut session: ClientSession, opts: DryRunOpts) -> anyhow
     let parameters = match opts.subcmd {
         DryRunCommand::Pbs(params) => args_to_params(ManagerType::Pbs, params),
         DryRunCommand::Slurm(params) => args_to_params(ManagerType::Slurm, params),
-        DryRunCommand::Firecrest(params) => firecrest_args_to_params(params),
+        DryRunCommand::Firecrest(params) => firecrest_args_to_params(*params),
     };
     let message = FromClientMessage::AutoAlloc(AutoAllocRequest::DryRun {
         parameters: parameters?,
@@ -585,7 +627,7 @@ async fn add_queue(mut session: ClientSession, opts: AddQueueOpts) -> anyhow::Re
         }
         AddQueueCommand::Firecrest(params) => {
             let no_dry_run = params.shared.no_dry_run;
-            (firecrest_args_to_params(params), !no_dry_run)
+            (firecrest_args_to_params(*params), !no_dry_run)
         }
     };
 

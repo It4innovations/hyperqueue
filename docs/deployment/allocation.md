@@ -323,8 +323,16 @@ passed to `sbatch` via `#SBATCH` directives, workers detect the Slurm environmen
 
 - **`--api-url`**: base URL of the FirecREST API.
 - **`--system`**: name of the target cluster as known to FirecREST.
-- **`--token-url`**: OAuth2 token endpoint. HyperQueue authenticates with the client-credentials grant and manages
-  (caches, refreshes) the short-lived access tokens automatically.
+- The credentials used to access the API, see [authentication](#authentication).
+
+### Authentication
+
+HyperQueue can authenticate to the FirecREST API in one of two ways.
+
+**Client credentials** (e.g. at CSCS), used in the example above. HyperQueue obtains short-lived access tokens with the
+OAuth2 client-credentials grant and manages (caches, refreshes) them automatically.
+
+- **`--token-url`**: OAuth2 token endpoint.
 - **`--client-id`**: OAuth2 client ID.
 - **`--client-secret-env`**: name of an environment variable that holds the OAuth2 client secret
   (`HQ_FIRECREST_CLIENT_SECRET` by default). The variable has to be set **in the environment of the server**. Only the
@@ -332,6 +340,39 @@ passed to `sbatch` via `#SBATCH` directives, workers detect the Slurm environmen
   also means that when you restore a server from a [journal](server.md#resuming-stoppedcrashed-server), the variable
   has to be set again, otherwise the queue will not be restored. Such a queue is removed (also from the journal), so
   you will have to re-create it with `hq alloc add`.
+
+**Access token file**, for sites where you obtain the access token yourself. For example, on
+[LUMI](https://docs.lumi-supercomputer.eu/development/api/firecrest/), FirecREST accepts personal access tokens that
+you generate in the LUMI web interface and that are valid for 24 hours:
+
+```bash
+$ install -m 600 /dev/null ~/.lumi-firecrest-token   # an empty file readable only by you
+$ cat > ~/.lumi-firecrest-token                       # paste the token, then press Ctrl+D
+$ hq alloc add firecrest \
+    --api-url https://api.lumi.csc.fi/v1 \
+    --system lumi \
+    --access-token-file ~/.lumi-firecrest-token \
+    --remote-hq-path /users/<user>/hq \
+    --remote-workdir /scratch/<project>/hq-alloc \
+    --time-limit 1h -- --account=<project> --partition=<partition>
+```
+
+- **`--access-token-file`**: path to a file that contains the access token (a JWT). The path refers to the machine
+  where **the server** runs; a relative path is resolved against the working directory of `hq alloc add`. Only the path
+  is stored in the queue configuration and in the journal, the token itself is never persisted. Make the file readable
+  only by you, the token gives the same access to the cluster as your login. The server warns if other users can read
+  it.
+
+The server reads the file whenever it needs a token, so **to replace an expiring token, simply overwrite the file**
+with a new one (e.g. copy it with `scp` to the machine where the server runs). There is no need to restart the server
+or to recreate the queue. The server logs when it starts using a new token and when the token expires, and it warns
+an hour before the expiration.
+
+While the token is expired, missing, or rejected by the API, the queue does not submit new allocations and does not
+update the status of its allocations. Already running workers are not affected, because they do not use the token.
+Such errors do not count towards the limits that [pause](#rate-limits) the queue or that consider its allocations
+finished, and the queue resumes as soon as you provide a valid token. This also applies when the server is restored
+from a [journal](server.md#resuming-stoppedcrashed-server) while the token is unavailable.
 
 Because the server cannot assume anything about the cluster's filesystem, you also have to provide cluster-side paths
 (they are used verbatim on the cluster and are not interpreted by the server):
@@ -441,7 +482,8 @@ allocations too quickly.
 
 It also uses additional safety limits. If `10` allocations in a succession fail to be submitted or if `3` allocations
 that were submitted fail to start in a succession, the corresponding allocation queue will be
-automatically [paused](#pausing-automatic-allocation).
+automatically [paused](#pausing-automatic-allocation). Submissions of a FirecREST queue that fail because its
+[access token](#authentication) is unavailable are not counted.
 
 ## Pausing automatic allocation
 

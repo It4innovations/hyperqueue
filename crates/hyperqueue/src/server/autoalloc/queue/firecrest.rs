@@ -14,6 +14,7 @@
 //! the worker access file itself through the FirecREST filesystem API, into
 //! `<home>/.hq-server/firecrest/<server-uid>` on the cluster (see [`ensure_remote_server_dir`]).
 
+use std::cell::RefCell;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -36,11 +37,11 @@ use crate::server::autoalloc::queue::slurm::{
     SlurmJobState, build_slurm_submit_script, parse_slurm_job_state,
 };
 use crate::server::autoalloc::queue::{
-    AllocationExternalStatus, AllocationStatusMap, AllocationSubmissionResult, QueueHandler,
-    SubmitMode,
+    AllocationExternalStatus, AllocationStatusMap, AllocationSubmissionResult,
+    CredentialsUnavailable, QueueHandler, SubmitMode,
 };
 use crate::server::autoalloc::{
-    Allocation, AutoAllocResult, FirecrestQueueParams, QueueId, QueueInfo,
+    Allocation, AutoAllocResult, FirecrestAuth, FirecrestQueueParams, QueueId, QueueInfo,
 };
 use tako::Map;
 
@@ -48,6 +49,10 @@ use tako::Map;
 /// CSCS tokens are valid for ~5 minutes; a request started just before the expiration
 /// could otherwise be rejected mid-flight.
 const TOKEN_EXPIRATION_SLACK: Duration = Duration::from_secs(30);
+
+/// How long before the expiration of a token from a file the user is warned to replace it.
+/// Personal tokens are typically valid for a day.
+const TOKEN_FILE_EXPIRATION_WARNING: Duration = Duration::from_secs(60 * 60);
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -66,6 +71,165 @@ struct CachedToken {
     expires_at: Option<Instant>,
 }
 
+/// Where the bearer tokens come from; built from [`FirecrestAuth`] when the handler is
+/// created, so that it can hold the secret that the queue parameters must not contain.
+enum TokenSource {
+    ClientCredentials {
+        token_url: String,
+        client_id: String,
+        client_secret: String,
+        /// Where the secret came from, to point the user to it when it is rejected
+        client_secret_env: String,
+    },
+    AccessTokenFile {
+        path: PathBuf,
+        last_read: RefCell<TokenFileState>,
+    },
+}
+
+impl TokenSource {
+    fn new(auth: &FirecrestAuth) -> anyhow::Result<Self> {
+        match auth {
+            FirecrestAuth::ClientCredentials {
+                token_url,
+                client_id,
+                client_secret_env,
+            } => {
+                let client_secret = std::env::var(client_secret_env).map_err(|_| {
+                    anyhow::anyhow!(
+                        "The environment variable `{client_secret_env}` with the FirecREST \
+client secret is not set in the environment of the server"
+                    )
+                })?;
+                Ok(Self::ClientCredentials {
+                    token_url: token_url.clone(),
+                    client_id: client_id.clone(),
+                    client_secret,
+                    client_secret_env: client_secret_env.clone(),
+                })
+            }
+            // The file is not read here: a missing or expired token must not prevent
+            // the queue from being restored from the journal, the user can fix it later.
+            FirecrestAuth::AccessTokenFile { path } => Ok(Self::AccessTokenFile {
+                path: path.clone(),
+                last_read: RefCell::new(TokenFileState::default()),
+            }),
+        }
+    }
+}
+
+/// What was logged about the token that was read from a token file last time, so that
+/// every message is logged once per token rather than for every request.
+#[derive(Default)]
+struct TokenFileState {
+    token: Option<String>,
+    expiration_warned: bool,
+}
+
+/// Reads the access token from the file, logs when the user has replaced it, and warns
+/// when it is about to expire. The user can fix all errors by writing a valid token into
+/// the file, so they are reported as [`CredentialsUnavailable`].
+fn read_new_token_file(
+    path: &Path,
+    last_read: &RefCell<TokenFileState>,
+) -> AutoAllocResult<String> {
+    let (token, expires_at) =
+        read_token_file(path).map_err(|error| CredentialsUnavailable(format!("{error:#}")))?;
+    let mut last_read = last_read.borrow_mut();
+    if last_read.token.as_deref() != Some(token.as_str()) {
+        match expires_at {
+            Some(expires_at) => log::info!(
+                "Using a new FirecREST access token from {path:?}, it expires at {}",
+                format_local_time(expires_at)
+            ),
+            None => log::info!(
+                "Using a new FirecREST access token from {path:?}, its expiration is unknown"
+            ),
+        }
+        warn_if_readable_by_others(path);
+        *last_read = TokenFileState {
+            token: Some(token.clone()),
+            expiration_warned: false,
+        };
+    }
+    if !last_read.expiration_warned
+        && let Some(expires_at) = expires_at
+        && expires_at <= SystemTime::now() + TOKEN_FILE_EXPIRATION_WARNING
+    {
+        log::warn!(
+            "The FirecREST access token in {path:?} expires at {}; replace it with a new one \
+to keep submitting allocations",
+            format_local_time(expires_at)
+        );
+        last_read.expiration_warned = true;
+    }
+    Ok(token)
+}
+
+fn format_local_time(time: SystemTime) -> String {
+    chrono::DateTime::<chrono::Local>::from(time)
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string()
+}
+
+/// Reads an access token provided by the user in a file, together with its expiration
+/// (if it is known).
+fn read_token_file(path: &Path) -> AutoAllocResult<(String, Option<SystemTime>)> {
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("Cannot read the FirecREST access token file {path:?}"))?;
+    let token = content.trim();
+    if token.is_empty() {
+        anyhow::bail!("The FirecREST access token file {path:?} is empty");
+    }
+
+    let expires_at = jwt_expiration(token);
+    if let Some(expires_at) = expires_at
+        && expires_at <= SystemTime::now() + TOKEN_EXPIRATION_SLACK
+    {
+        anyhow::bail!(
+            "The FirecREST access token in {path:?} expired at {}; replace it with a new one",
+            format_local_time(expires_at)
+        );
+    }
+    Ok((token.to_string(), expires_at))
+}
+
+/// The token grants the same access as the user's login, so warn (like SSH does for
+/// private keys) when other users can read it.
+fn warn_if_readable_by_others(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(metadata) = std::fs::metadata(path)
+            && metadata.permissions().mode() & 0o077 != 0
+        {
+            log::warn!(
+                "The FirecREST access token file {path:?} is accessible by other users; \
+restrict its permissions, e.g. with `chmod 600`"
+            );
+        }
+    }
+}
+
+/// Returns the expiration time (the `exp` claim) of a JWT, or `None` if the token is not a
+/// JWT or has no expiration. The signature is not verified, that is the job of the API.
+fn jwt_expiration(token: &str) -> Option<SystemTime> {
+    use base64::Engine;
+
+    #[derive(Deserialize)]
+    struct Claims {
+        /// Seconds since the epoch; RFC 7519 allows a fractional value
+        exp: Option<f64>,
+    }
+
+    let payload = token.split('.').nth(1)?;
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .ok()?;
+    let exp = serde_json::from_slice::<Claims>(&payload).ok()?.exp?;
+    (exp.is_finite() && exp >= 0.0).then(|| UNIX_EPOCH + Duration::from_secs_f64(exp))
+}
+
 /// Shared context for performing authenticated FirecREST requests.
 /// It is cheaply cloneable so that it can be moved into the `'static` futures returned
 /// by the [`QueueHandler`] methods.
@@ -77,7 +241,7 @@ struct CachedToken {
 struct FirecrestContext {
     client: reqwest::Client,
     config: Rc<FirecrestQueueParams>,
-    client_secret: Rc<String>,
+    token_source: Rc<TokenSource>,
     token: Rc<Mutex<Option<CachedToken>>>,
 }
 
@@ -186,11 +350,25 @@ struct ChecksumModel {
 }
 
 impl FirecrestContext {
-    /// Returns a valid bearer token, fetching a fresh one through the OAuth2
-    /// client-credentials grant if the cached one is missing or about to expire.
+    /// Returns a valid bearer token. A token from a file is read again every time;
+    /// otherwise a fresh one is fetched if the cached one is missing or about to expire.
     /// A token without a known lifetime is kept until a request is rejected with 401
     /// (see [`Self::request_with_auth_retry`]).
     async fn bearer_token(&self) -> AutoAllocResult<String> {
+        let (token_url, client_id, client_secret, client_secret_env) =
+            match self.token_source.as_ref() {
+                // Read on every use, so that a replaced token is picked up right away
+                TokenSource::AccessTokenFile { path, last_read } => {
+                    return read_new_token_file(path, last_read);
+                }
+                TokenSource::ClientCredentials {
+                    token_url,
+                    client_id,
+                    client_secret,
+                    client_secret_env,
+                } => (token_url, client_id, client_secret, client_secret_env),
+            };
+
         let mut cached = self.token.lock().await;
         if let Some(token) = cached.as_ref()
             && token
@@ -200,29 +378,36 @@ impl FirecrestContext {
             return Ok(token.token.clone());
         }
 
-        log::debug!(
-            "Fetching FirecREST auth token from {}",
-            self.config.token_url
-        );
+        let fresh = self
+            .client_credentials_token(token_url, client_id, client_secret, client_secret_env)
+            .await?;
+        *cached = Some(fresh.clone());
+        Ok(fresh.token)
+    }
+
+    /// Fetches a token through the OAuth2 client-credentials grant.
+    async fn client_credentials_token(
+        &self,
+        token_url: &str,
+        client_id: &str,
+        client_secret: &str,
+        client_secret_env: &str,
+    ) -> AutoAllocResult<CachedToken> {
+        log::debug!("Fetching FirecREST auth token from {token_url}");
         // RFC 6749 §2.3.1: every authorization server must support HTTP Basic client
         // authentication (body credentials are optional, and Keycloak clients can be set
         // to reject them). The id and secret are form-urlencoded before being encoded.
         let response = self
             .client
-            .post(&self.config.token_url)
+            .post(token_url)
             .basic_auth(
-                form_urlencode(&self.config.client_id),
-                Some(form_urlencode(&self.client_secret)),
+                form_urlencode(client_id),
+                Some(form_urlencode(client_secret)),
             )
             .form(&[("grant_type", "client_credentials")])
             .send()
             .await
-            .with_context(|| {
-                format!(
-                    "Cannot reach the OAuth2 token endpoint `{}`",
-                    self.config.token_url
-                )
-            })?;
+            .with_context(|| format!("Cannot reach the OAuth2 token endpoint `{token_url}`"))?;
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
@@ -236,10 +421,10 @@ impl FirecrestContext {
                 format!(
                     "The OAuth2 token endpoint `{}` rejected the FirecREST client credentials; \
 check `--client-id` and the client secret in the environment variable `{}` of the server",
-                    self.config.token_url, self.config.client_secret_env
+                    token_url, client_secret_env
                 )
             } else {
-                format!("OAuth2 token request to `{}` failed", self.config.token_url)
+                format!("OAuth2 token request to `{token_url}` failed")
             };
             return Err(response_error(status, &body).context(message));
         }
@@ -248,14 +433,12 @@ check `--client-id` and the client secret in the environment variable `{}` of th
             .await
             .context("Cannot parse OAuth2 token response")?;
 
-        let fresh = CachedToken {
+        Ok(CachedToken {
             token: token.access_token,
             expires_at: token
                 .expires_in
                 .map(|secs| Instant::now() + Duration::from_secs(secs)),
-        };
-        *cached = Some(fresh.clone());
-        Ok(fresh.token)
+        })
     }
 
     /// Drops the cached token, but only if it is still the one that was just rejected;
@@ -283,10 +466,22 @@ check `--client-id` and the client secret in the environment variable `{}` of th
             return Ok(response);
         }
 
-        log::debug!("FirecREST rejected the auth token, retrying with a fresh one");
         self.invalidate_token(&token).await;
-        let token = self.bearer_token().await?;
-        build(token)
+        let fresh = self.bearer_token().await?;
+        // A token provided by the user stays the same until the user replaces it
+        if let TokenSource::AccessTokenFile { path, .. } = self.token_source.as_ref()
+            && fresh == token
+        {
+            let body = response.text().await.unwrap_or_default();
+            return Err(CredentialsUnavailable(format!(
+                "FirecREST rejected the access token from {path:?} (HTTP status 401: {}); \
+replace it with a new one",
+                body.trim()
+            ))
+            .into());
+        }
+        log::debug!("FirecREST rejected the auth token, retrying with a fresh one");
+        build(fresh)
             .send()
             .await
             .context("Cannot reach the FirecREST API")
@@ -766,13 +961,7 @@ impl FirecrestHandler {
         config: FirecrestQueueParams,
     ) -> anyhow::Result<Self> {
         config.validate()?;
-        let client_secret = std::env::var(&config.client_secret_env).map_err(|_| {
-            anyhow::anyhow!(
-                "The environment variable `{}` with the FirecREST client secret is not set \
-in the environment of the server",
-                config.client_secret_env
-            )
-        })?;
+        let token_source = TokenSource::new(&config.auth)?;
         let client = reqwest::Client::builder()
             .timeout(HTTP_TIMEOUT)
             .build()
@@ -782,7 +971,7 @@ in the environment of the server",
             ctx: FirecrestContext {
                 client,
                 config: Rc::new(config),
-                client_secret: Rc::new(client_secret),
+                token_source: Rc::new(token_source),
                 token: Rc::new(Mutex::new(None)),
             },
             server_directory,
@@ -814,6 +1003,9 @@ impl QueueHandler for FirecrestHandler {
         let remote_server_dir = self.remote_server_dir.clone();
 
         Box::pin(async move {
+            // Do not create an allocation directory if the credentials are not available
+            ctx.bearer_token().await?;
+
             let remote_server_dir = match (mode, &ctx.config.remote_server_dir) {
                 // A dry run does not have access to the server directory, so it does not
                 // upload anything. It only checks that the upload location can be found;
@@ -932,6 +1124,11 @@ impl QueueHandler for FirecrestHandler {
         let remote_server_dir = self.remote_server_dir.clone();
 
         Box::pin(async move {
+            // Unlike the client secret, the token file is not read when the handler is
+            // created, so check it here to report a missing or expired token right away.
+            if let TokenSource::AccessTokenFile { path, last_read } = ctx.token_source.as_ref() {
+                read_new_token_file(path, last_read)?;
+            }
             remote_server_dir
                 .get_or_try_init(|| ensure_remote_server_dir(&ctx, &server_directory))
                 .await?;
@@ -974,6 +1171,89 @@ mod tests {
     fn form_urlencode_client_credentials() {
         assert_eq!(form_urlencode("hq-client_1.x~"), "hq-client_1.x%7E");
         assert_eq!(form_urlencode("a:b/c+d e%"), "a%3Ab%2Fc%2Bd+e%25");
+    }
+
+    fn jwt(claims: &str) -> String {
+        use base64::Engine;
+        let encode =
+            |value: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.as_bytes());
+        format!(
+            "{}.{}.signature",
+            encode(r#"{"alg":"RS256","typ":"JWT"}"#),
+            encode(claims)
+        )
+    }
+
+    #[test]
+    fn jwt_expiration_is_read_from_claims() {
+        assert_eq!(
+            jwt_expiration(&jwt(r#"{"sub":"user","exp":1700000000}"#)),
+            Some(UNIX_EPOCH + Duration::from_secs(1700000000))
+        );
+        assert_eq!(
+            jwt_expiration(&jwt(r#"{"exp":1700000000.5}"#)),
+            Some(UNIX_EPOCH + Duration::from_secs_f64(1700000000.5))
+        );
+    }
+
+    #[test]
+    fn jwt_expiration_is_unknown_for_other_tokens() {
+        assert_eq!(jwt_expiration(&jwt(r#"{"sub":"user"}"#)), None);
+        assert_eq!(jwt_expiration(&jwt(r#"{"exp":"tomorrow"}"#)), None);
+        assert_eq!(jwt_expiration(&jwt(r#"{"exp":-1}"#)), None);
+        assert_eq!(jwt_expiration(&jwt("not json")), None);
+        assert_eq!(jwt_expiration("opaque-token"), None);
+        assert_eq!(jwt_expiration("a.!!!.c"), None);
+    }
+
+    fn token_file(content: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("token");
+        std::fs::write(&path, content).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn token_file_is_trimmed() {
+        let token = jwt(&format!(
+            r#"{{"exp":{}}}"#,
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 3600
+        ));
+        let (_dir, path) = token_file(&format!("  {token}\n"));
+        let (read, expires_at) = read_token_file(&path).unwrap();
+        assert_eq!(read, token);
+        assert!(expires_at.is_some());
+    }
+
+    #[test]
+    fn token_file_errors() {
+        let (_dir, path) = token_file(" \n");
+        assert!(
+            read_token_file(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("is empty")
+        );
+
+        let (_dir, path) = token_file(&jwt(r#"{"exp":1700000000}"#));
+        assert!(
+            read_token_file(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("expired at")
+        );
+
+        let (dir, _) = token_file("");
+        assert!(
+            read_token_file(&dir.path().join("missing"))
+                .unwrap_err()
+                .to_string()
+                .contains("Cannot read")
+        );
     }
 
     fn job(state: &str, start: Option<i64>, end: Option<i64>) -> JobModel {

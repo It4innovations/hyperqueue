@@ -10,6 +10,7 @@ use crate::server::autoalloc::state::{AllocationId, AllocationWorkdir};
 use crate::server::autoalloc::{Allocation, AutoAllocResult, QueueId};
 use serde::{Deserialize, Serialize};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
 use tako::Map;
@@ -57,14 +58,8 @@ pub struct FirecrestQueueParams {
     pub api_url: String,
     /// Name of the target system (cluster), e.g. `daint`
     pub system: String,
-    /// OAuth2 token endpoint used for the client credentials grant
-    pub token_url: String,
-    /// OAuth2 client ID
-    pub client_id: String,
-    /// Name of an environment variable (in the environment of the **server**) that holds
-    /// the OAuth2 client secret. The secret itself is deliberately never stored here,
-    /// because queue parameters are persisted into the journal.
-    pub client_secret_env: String,
+    /// How the server authenticates to the FirecREST API
+    pub auth: FirecrestAuth,
     /// Path to the `hq` binary on the target cluster
     pub remote_hq_path: String,
     /// Directory on the target cluster that contains the worker access file (`access.json`).
@@ -73,6 +68,31 @@ pub struct FirecrestQueueParams {
     pub remote_server_dir: Option<String>,
     /// Existing directory on the target cluster where allocation stdout/stderr are written
     pub remote_workdir: String,
+}
+
+/// How the server obtains the bearer tokens for the FirecREST API.
+///
+/// No secret is ever stored here, because queue parameters are persisted into the journal.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub enum FirecrestAuth {
+    /// The OAuth2 client credentials grant
+    ClientCredentials {
+        /// OAuth2 token endpoint
+        token_url: String,
+        /// OAuth2 client ID
+        client_id: String,
+        /// Name of an environment variable (in the environment of the **server**) that
+        /// holds the OAuth2 client secret
+        client_secret_env: String,
+    },
+    /// A JWT access token that the user obtained by other means (e.g. a personal token
+    /// from a web portal) and keeps up to date in a file
+    AccessTokenFile {
+        /// Absolute path to the file with the token, on the machine where the **server**
+        /// runs. The file is read again whenever a token is needed, so that the user can
+        /// replace an expiring token without touching the queue.
+        path: PathBuf,
+    },
 }
 
 impl FirecrestQueueParams {
@@ -227,6 +247,20 @@ pub enum AllocationExternalStatus {
 }
 
 pub type AllocationStatusMap = Map<AllocationId, AutoAllocResult<AllocationExternalStatus>>;
+
+/// Error of a [`QueueHandler`] that cannot authenticate to its allocation manager until the
+/// user provides new credentials, e.g. because an access token has expired.
+///
+/// Nothing is wrong with the queue or its allocations in that case, so such failures do not
+/// count towards pausing the queue or towards considering its allocations finished.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct CredentialsUnavailable(pub String);
+
+/// Returns true if the error was caused by [`CredentialsUnavailable`].
+pub fn is_credentials_unavailable(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<CredentialsUnavailable>().is_some()
+}
 
 /// Handler that can communicate with some allocation queue (e.g. PBS/Slurm queue)
 pub trait QueueHandler {
