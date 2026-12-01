@@ -54,6 +54,8 @@ class MockFirecrest:
         # Injected failures: (HTTP status, response payload or None for the default payload)
         self.fail_api: List[Tuple[int, Optional[dict]]] = []
         self.fail_token: List[Tuple[int, Optional[dict]]] = []
+        # Injected failures of job cancellations only (other requests are not affected)
+        self.fail_cancel: List[Tuple[int, Optional[dict]]] = []
         # Token lifetime in seconds; None omits `expires_in` from the token response
         self.token_expires_in: Optional[int] = 300
 
@@ -96,6 +98,10 @@ class MockFirecrest:
     def fail_next_api_request(self, code: int, count: int = 1, payload: Optional[dict] = None):
         with self.lock:
             self.fail_api.extend([(code, payload)] * count)
+
+    def fail_next_cancel_request(self, code: int, payload: Optional[dict] = None):
+        with self.lock:
+            self.fail_cancel.append((code, payload))
 
     def fail_next_token_request(self, code: int, count: int = 1, payload: Optional[dict] = None):
         with self.lock:
@@ -367,6 +373,10 @@ class MockFirecrest:
                     if not self.check_auth() or self.injected_fault():
                         return
                     with mock.lock:
+                        if mock.fail_cancel:
+                            code, payload = mock.fail_cancel.pop(0)
+                            self.reply(code, payload)
+                            return
                         job = mock.jobs.get(m.group(1))
                         if job is None:
                             self.reply(404, {"message": "job not found"})

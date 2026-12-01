@@ -590,12 +590,26 @@ probably not their home directory; {REMOTE_SERVER_DIR_HINT}",
             .await?;
         // A job that has already finished or was removed from the scheduler's memory
         // cannot be canceled, which is fine for our purposes.
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(());
         }
-        check_response(response)
-            .await
-            .with_context(|| format!("FirecREST cancellation of job {allocation_id} failed"))?;
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            if SLURM_JOB_ALREADY_ENDED_MESSAGES
+                .iter()
+                .any(|message| body.contains(message))
+            {
+                log::debug!(
+                    "FirecREST job {allocation_id} has already ended: {}",
+                    body.trim()
+                );
+                return Ok(());
+            }
+            return Err(response_error(status, &body).context(format!(
+                "FirecREST cancellation of job {allocation_id} failed"
+            )));
+        }
         Ok(())
     }
 }
@@ -609,6 +623,15 @@ async fn check_response(response: reqwest::Response) -> AutoAllocResult<reqwest:
         Err(response_error(status, &body))
     }
 }
+
+/// Errors of `scancel` for a job that has already ended or is ending. FirecREST reports them
+/// as a failed cancellation (even though `scancel` exits successfully for the first one), but
+/// there is nothing left to cancel. This happens e.g. when the server stops: its workers exit,
+/// so their jobs are completing by the time they are canceled.
+const SLURM_JOB_ALREADY_ENDED_MESSAGES: &[&str] = &[
+    "Job/step already completing or completed",
+    "Invalid job id specified",
+];
 
 /// Maximum number of characters of an error response body that are put into an error
 /// message (a gateway can answer with a whole HTML page).
