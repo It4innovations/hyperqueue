@@ -51,8 +51,9 @@ class MockFirecrest:
         # "METHOD endpoint" -> number of requests
         self.counters: Dict[str, int] = {}
         self.deleted_jobs: List[str] = []
-        self.fail_api: List[int] = []
-        self.fail_token: List[int] = []
+        # Injected failures: (HTTP status, response payload or None for the default payload)
+        self.fail_api: List[Tuple[int, Optional[dict]]] = []
+        self.fail_token: List[Tuple[int, Optional[dict]]] = []
         # Token lifetime in seconds; None omits `expires_in` from the token response
         self.token_expires_in: Optional[int] = 300
 
@@ -90,13 +91,13 @@ class MockFirecrest:
                 job["start"] = job["start"] or now
                 job["end"] = now
 
-    def fail_next_api_request(self, code: int, count: int = 1):
+    def fail_next_api_request(self, code: int, count: int = 1, payload: Optional[dict] = None):
         with self.lock:
-            self.fail_api.extend([code] * count)
+            self.fail_api.extend([(code, payload)] * count)
 
-    def fail_next_token_request(self, code: int, count: int = 1):
+    def fail_next_token_request(self, code: int, count: int = 1, payload: Optional[dict] = None):
         with self.lock:
-            self.fail_token.extend([code] * count)
+            self.fail_token.extend([(code, payload)] * count)
 
     def counter(self, key: str) -> int:
         with self.lock:
@@ -149,8 +150,8 @@ class MockFirecrest:
             def injected_fault(self) -> bool:
                 with mock.lock:
                     if mock.fail_api:
-                        code = mock.fail_api.pop(0)
-                        self.reply(code, {"message": f"injected failure {code}"})
+                        code, payload = mock.fail_api.pop(0)
+                        self.reply(code, payload if payload is not None else {"message": f"injected failure {code}"})
                         return True
                 return False
 
@@ -165,8 +166,10 @@ class MockFirecrest:
                     self.count("POST /token")
                     with mock.lock:
                         if mock.fail_token:
-                            code = mock.fail_token.pop(0)
-                            self.reply(code, {"error": f"injected token failure {code}"})
+                            code, payload = mock.fail_token.pop(0)
+                            self.reply(
+                                code, payload if payload is not None else {"error": f"injected token failure {code}"}
+                            )
                             return
                         mock.token_counter += 1
                         n = mock.token_counter

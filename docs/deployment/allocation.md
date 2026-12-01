@@ -342,7 +342,10 @@ Because the server cannot assume anything about the cluster's filesystem, you al
   which tells the workers where the server runs and provides authentication keys. If it is not set, the server uploads
   the access file itself, see [below](#worker-access-file).
 - **`--remote-workdir`**: directory **on the cluster** used as the working directory of the allocations (stdout/stderr
-  of the allocations are placed there). It has to exist before the first allocation starts.
+  of the allocations are placed there). It has to exist before the first allocation starts. Unlike `--remote-hq-path`,
+  it is **not** expanded by a shell (it is passed to FirecREST and to `#SBATCH --output/--error` as is), so it has to
+  be an absolute path without environment variables, e.g. `/users/<user>/hq-alloc` rather than `$HOME/hq-alloc`. It
+  also cannot contain whitespace or `%`, because it is used in `#SBATCH` directives.
 
 ### Worker access file
 

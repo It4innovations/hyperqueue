@@ -164,6 +164,30 @@ def test_firecrest_token_error_message(hq_env: HqEnv, remote_server_dir: Optiona
         assert "--remote-server-dir" not in output
 
 
+@pytest.mark.parametrize("error", ["invalid_client", "unauthorized_client"])
+def test_firecrest_token_bad_request_invalid_client(hq_env: HqEnv, error: str):
+    with MockFirecrest() as mock:
+        start_server(hq_env)
+        # RFC 6749 §5.2: servers other than Keycloak can reject client credentials with 400
+        mock.fail_next_token_request(400, payload={"error": error})
+        hq_env.command(
+            ["alloc", "dry-run", "firecrest"] + firecrest_queue_args(mock),
+            expect_fail="rejected the FirecREST client credentials",
+        )
+
+
+def test_firecrest_token_bad_request_other_error(hq_env: HqEnv):
+    with MockFirecrest() as mock:
+        start_server(hq_env)
+        mock.fail_next_token_request(400, payload={"error": "unsupported_grant_type"})
+        with pytest.raises(Exception) as error:
+            hq_env.command(["alloc", "dry-run", "firecrest"] + firecrest_queue_args(mock))
+        output = str(error.value)
+        assert f"OAuth2 token request to `{mock.token_url}` failed" in output
+        assert "unsupported_grant_type" in output
+        assert "rejected the FirecREST client credentials" not in output
+
+
 def test_firecrest_token_server_error(hq_env: HqEnv):
     with MockFirecrest() as mock:
         start_server(hq_env)
@@ -462,6 +486,51 @@ def test_firecrest_home_directory_api_error_has_no_hint(hq_env: HqEnv, code: int
         assert "FirecREST system list query failed" in output
         assert f"HTTP status {code}" in output
         assert "--remote-server-dir" not in output
+
+
+def test_firecrest_api_subscription_error(hq_env: HqEnv):
+    with MockFirecrest() as mock:
+        start_server(hq_env)
+        # The CSCS API gateway answers like this when the OAuth2 client application is not
+        # subscribed to the FirecREST API
+        mock.fail_next_api_request(
+            403,
+            payload={
+                "code": "900908",
+                "message": "Resource forbidden ",
+                "description": "User is NOT authorized to access the Resource. API Subscription validation failed.",
+            },
+        )
+        with pytest.raises(Exception) as error:
+            add_queue(hq_env, mock, remote_server_dir=None)
+        output = str(error.value)
+        assert "not subscribed to the FirecREST API" in output
+        assert "HTTP status 403" in output
+        assert "--remote-server-dir" not in output
+
+
+@pytest.mark.parametrize(
+    "workdir", ["$HOME/hq", "${SCRATCH}/hq", "relative/hq", "~/hq", "/scratch/my runs", "/scratch/50%j"]
+)
+def test_firecrest_remote_workdir_must_be_literal_absolute_path(hq_env: HqEnv, workdir: str):
+    with MockFirecrest() as mock:
+        start_server(hq_env)
+        args = firecrest_queue_args(mock)
+        args[args.index("--remote-workdir") + 1] = workdir
+        with pytest.raises(Exception) as error:
+            hq_env.command(["alloc", "add", "firecrest", "--no-dry-run"] + args)
+        assert "`--remote-workdir`" in str(error.value)
+        assert mock.counter("POST /token") == 0
+
+
+@pytest.mark.parametrize("server_dir", ["~/.hq-server", '/users/a"b'])
+def test_firecrest_remote_server_dir_validation(hq_env: HqEnv, server_dir: str):
+    with MockFirecrest() as mock:
+        start_server(hq_env)
+        with pytest.raises(Exception) as error:
+            add_queue(hq_env, mock, remote_server_dir=server_dir)
+        assert "`--remote-server-dir`" in str(error.value)
+        assert mock.counter("POST /token") == 0
 
 
 def test_firecrest_dry_run_without_server_dir(hq_env: HqEnv):

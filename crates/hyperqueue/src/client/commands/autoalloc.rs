@@ -129,6 +129,10 @@ struct FirecrestQueueOpts {
     remote_server_dir: Option<String>,
 
     /// Existing directory on the target cluster where allocation stdout/stderr will be written
+    ///
+    /// It has to be an absolute path. Unlike `--remote-hq-path`, it is not expanded by a
+    /// shell on the cluster, so it cannot contain e.g. `$HOME` or `~`. It also cannot contain
+    /// whitespace or `%`.
     #[arg(long)]
     remote_workdir: String,
 
@@ -508,7 +512,7 @@ fn firecrest_args_to_params(opts: FirecrestQueueOpts) -> anyhow::Result<QueuePar
     } = opts;
 
     let mut params = args_to_params(ManagerType::Firecrest, shared)?;
-    params.firecrest = Some(FirecrestQueueParams {
+    let firecrest = FirecrestQueueParams {
         api_url,
         system,
         token_url,
@@ -517,7 +521,9 @@ fn firecrest_args_to_params(opts: FirecrestQueueOpts) -> anyhow::Result<QueuePar
         remote_hq_path,
         remote_server_dir,
         remote_workdir,
-    });
+    };
+    firecrest.validate()?;
+    params.firecrest = Some(firecrest);
     Ok(params)
 }
 

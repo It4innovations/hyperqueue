@@ -75,6 +75,59 @@ pub struct FirecrestQueueParams {
     pub remote_workdir: String,
 }
 
+impl FirecrestQueueParams {
+    /// Checks the paths on the target cluster that the server cannot verify itself.
+    ///
+    /// It is called by the client when the queue is created, and again by the server, because
+    /// queue parameters can also come from a journal.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        validate_remote_workdir(&self.remote_workdir)?;
+        if let Some(dir) = &self.remote_server_dir {
+            validate_remote_server_dir(dir)?;
+        }
+        Ok(())
+    }
+}
+
+/// The remote working directory is passed verbatim to FirecREST (as the job working directory)
+/// and, unquoted, to `#SBATCH --output/--error`, where no shell expansion happens and `%`
+/// starts a Slurm filename pattern.
+fn validate_remote_workdir(path: &str) -> anyhow::Result<()> {
+    if !path.starts_with('/') {
+        anyhow::bail!(
+            "`--remote-workdir` has to be an absolute path on the target cluster, got `{path}`"
+        );
+    }
+    if path.contains('$') {
+        anyhow::bail!(
+            "`--remote-workdir` is not expanded by a shell on the target cluster, so it cannot \
+contain environment variables; use an absolute path instead of `{path}`"
+        );
+    }
+    if path.contains(|c: char| c.is_whitespace() || c == '%') {
+        anyhow::bail!(
+            "`--remote-workdir` is used in `#SBATCH` directives, so it cannot contain whitespace \
+or `%`, got `{path}`"
+        );
+    }
+    Ok(())
+}
+
+/// The remote server directory is put into double quotes in the worker start command, where
+/// the shell expands environment variables, but not `~`.
+fn validate_remote_server_dir(path: &str) -> anyhow::Result<()> {
+    if path.starts_with('~') {
+        anyhow::bail!(
+            "`--remote-server-dir` cannot start with `~`, because it is not expanded inside the \
+worker start command; use e.g. `$HOME` instead of `{path}`"
+        );
+    }
+    if path.contains('"') {
+        anyhow::bail!("`--remote-server-dir` cannot contain `\"`, got `{path}`");
+    }
+    Ok(())
+}
+
 // Wrapper that exposes some methods and doesn't allow pub access to the queue parameter
 // fields.
 #[derive(Debug, Clone)]
@@ -208,5 +261,36 @@ pub trait QueueHandler {
     /// Called when the queue is created or restored from the journal.
     fn prepare(&mut self) -> Pin<Box<dyn Future<Output = AutoAllocResult<()>>>> {
         Box::pin(async { Ok(()) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{validate_remote_server_dir, validate_remote_workdir};
+
+    #[test]
+    fn remote_workdir() {
+        assert!(validate_remote_workdir("/users/me/hq-alloc").is_ok());
+        for path in [
+            "hq-alloc",
+            "~/hq",
+            "$HOME/hq",
+            "/scratch/${USER}",
+            "/a b",
+            "/a\tb",
+            "/x/%j",
+        ] {
+            assert!(validate_remote_workdir(path).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn remote_server_dir() {
+        for path in ["/users/me/.hq-server", "$HOME/.hq-server", "relative/dir"] {
+            assert!(validate_remote_server_dir(path).is_ok(), "{path}");
+        }
+        for path in ["~/.hq-server", "~", "/a\"b"] {
+            assert!(validate_remote_server_dir(path).is_err(), "{path}");
+        }
     }
 }
