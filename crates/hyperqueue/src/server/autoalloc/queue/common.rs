@@ -39,7 +39,7 @@ pub fn create_allocation_dir(
     id: QueueId,
     name: Option<&String>,
     allocation_num: u64,
-) -> Result<AllocationWorkdir, std::io::Error> {
+) -> anyhow::Result<AllocationWorkdir> {
     let mut dir = server_directory;
     dir.push("autoalloc");
 
@@ -52,7 +52,8 @@ pub fn create_allocation_dir(
     dir.push(dir_name);
     dir.push(format!("{allocation_num:03}"));
 
-    std::fs::create_dir_all(&dir)?;
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("Cannot create allocation directory {}", dir.display()))?;
 
     Ok(dir.into())
 }
