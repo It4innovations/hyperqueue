@@ -685,9 +685,7 @@ async fn queue_try_submit(
             Err(err) => {
                 let queue = get_or_return!(autoalloc.get_queue_mut(queue_id));
                 if !on_credentials_error(queue, queue_id, &err) {
-                    log::error!(
-                        "Failed to create allocation directory for queue {queue_id}: {err:?}"
-                    );
+                    log::error!("Failed to prepare allocation for queue {queue_id}: {err:?}");
                     queue.limiter_mut().on_submission_fail();
                 }
                 break;
