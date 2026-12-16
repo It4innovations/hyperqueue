@@ -929,6 +929,29 @@ def test_firecrest_remove_queue_without_access_token(hq_env: HqEnv, tmp_path):
         assert mock.deleted_jobs == ["1"]
 
 
+def test_firecrest_rejected_access_token_is_not_resubmitted(hq_env: HqEnv, tmp_path):
+    token_file = tmp_path / "token"
+    token = make_jwt("user")
+    write_token(token_file, token)
+    with MockFirecrest() as mock:
+        mock.user_tokens.add(token)
+        start_server(hq_env)
+        add_queue(hq_env, mock, access_token_file=str(token_file))
+        # The token is revoked before there is anything to submit
+        mock.user_tokens.clear()
+        prepare_tasks(hq_env)
+        wait_until(lambda: mock.counter("POST /compute/jobs") == 1)
+
+        # Many scheduling cycles
+        time.sleep(3)
+        assert mock.counter("POST /compute/jobs") == 1
+
+        new_token = make_jwt("new")
+        mock.user_tokens.add(new_token)
+        write_token(token_file, new_token)
+        wait_for_alloc(hq_env, "QUEUED", "1")
+
+
 def test_firecrest_access_token_expiration_warning(hq_env: HqEnv, tmp_path):
     token_file = tmp_path / "token"
     token = make_jwt("user", expires_in=30 * 60)
