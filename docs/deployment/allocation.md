@@ -374,6 +374,12 @@ Such errors do not count towards the limits that [pause](#rate-limits) the queue
 finished, and the queue resumes as soon as you provide a valid token. This also applies when the server is restored
 from a [journal](server.md#resuming-stoppedcrashed-server) while the token is unavailable.
 
+!!! warning
+
+    HyperQueue cannot cancel allocations without a valid token. Removing a queue with active allocations then fails
+    and the queue is kept, so provide a new token and remove it again. If you stop the server while the token is
+    unavailable, the Slurm jobs stay on the cluster and you have to cancel them there with `scancel`.
+
 Because the server cannot assume anything about the cluster's filesystem, you also have to provide cluster-side paths
 (they are used verbatim on the cluster and are not interpreted by the server):
 

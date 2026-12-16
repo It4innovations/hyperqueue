@@ -54,6 +54,10 @@ const TOKEN_EXPIRATION_SLACK: Duration = Duration::from_secs(30);
 /// Personal tokens are typically valid for a day.
 const TOKEN_FILE_EXPIRATION_WARNING: Duration = Duration::from_secs(60 * 60);
 
+/// The largest accepted `exp` claim of a token (the end of the year 9999). Larger values
+/// cannot be converted to a time and printed without panicking.
+const MAX_TOKEN_EXPIRATION_SECS: f64 = 253_402_300_799.0;
+
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Directory (relative to the home directory on the cluster) where the server uploads
@@ -227,7 +231,9 @@ fn jwt_expiration(token: &str) -> Option<SystemTime> {
         .decode(payload.trim_end_matches('='))
         .ok()?;
     let exp = serde_json::from_slice::<Claims>(&payload).ok()?.exp?;
-    (exp.is_finite() && exp >= 0.0).then(|| UNIX_EPOCH + Duration::from_secs_f64(exp))
+    (0.0..=MAX_TOKEN_EXPIRATION_SECS)
+        .contains(&exp)
+        .then(|| UNIX_EPOCH + Duration::from_secs_f64(exp))
 }
 
 /// Shared context for performing authenticated FirecREST requests.
@@ -1179,7 +1185,7 @@ mod tests {
             |value: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.as_bytes());
         format!(
             "{}.{}.signature",
-            encode(r#"{"alg":"RS256","typ":"JWT"}"#),
+            encode(r#"{"alg":"RS256"}"#),
             encode(claims)
         )
     }
@@ -1201,6 +1207,8 @@ mod tests {
         assert_eq!(jwt_expiration(&jwt(r#"{"sub":"user"}"#)), None);
         assert_eq!(jwt_expiration(&jwt(r#"{"exp":"tomorrow"}"#)), None);
         assert_eq!(jwt_expiration(&jwt(r#"{"exp":-1}"#)), None);
+        assert_eq!(jwt_expiration(&jwt(r#"{"exp":1e13}"#)), None);
+        assert_eq!(jwt_expiration(&jwt(r#"{"exp":1e30}"#)), None);
         assert_eq!(jwt_expiration(&jwt("not json")), None);
         assert_eq!(jwt_expiration("opaque-token"), None);
         assert_eq!(jwt_expiration("a.!!!.c"), None);
