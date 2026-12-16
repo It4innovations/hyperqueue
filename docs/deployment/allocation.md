@@ -373,6 +373,7 @@ update the status of its allocations. Already running workers are not affected, 
 Such errors do not count towards the limits that [pause](#rate-limits) the queue or that consider its allocations
 finished, and the queue resumes as soon as you provide a valid token. This also applies when the server is restored
 from a [journal](server.md#resuming-stoppedcrashed-server) while the token is unavailable.
+A token rejected by the API is tried again only after 5 minutes, or as soon as you replace it.
 
 !!! warning
 

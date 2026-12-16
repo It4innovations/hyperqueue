@@ -58,6 +58,10 @@ const TOKEN_FILE_EXPIRATION_WARNING: Duration = Duration::from_secs(60 * 60);
 /// cannot be converted to a time and printed without panicking.
 const MAX_TOKEN_EXPIRATION_SECS: f64 = 253_402_300_799.0;
 
+/// How long a token from a file that the API has rejected is not sent again, unless the user
+/// replaces it. It is retried eventually, because the rejection may have been temporary.
+const REJECTED_TOKEN_RETRY_DELAY: Duration = Duration::from_secs(5 * 60);
+
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Directory (relative to the home directory on the cluster) where the server uploads
@@ -122,12 +126,14 @@ client secret is not set in the environment of the server"
     }
 }
 
-/// What was logged about the token that was read from a token file last time, so that
-/// every message is logged once per token rather than for every request.
+/// What is known about the token that was read from a token file last time. It is reset
+/// when the token in the file changes.
 #[derive(Default)]
 struct TokenFileState {
     token: Option<String>,
     expiration_warned: bool,
+    /// When the API has rejected the token the last time
+    rejected_at: Option<Instant>,
 }
 
 /// Reads the access token from the file, logs when the user has replaced it, and warns
@@ -154,7 +160,17 @@ fn read_new_token_file(
         *last_read = TokenFileState {
             token: Some(token.clone()),
             expiration_warned: false,
+            rejected_at: None,
         };
+    }
+    // Without this, the queue would keep submitting with a token that cannot work
+    if let Some(rejected_at) = last_read.rejected_at
+        && rejected_at.elapsed() < REJECTED_TOKEN_RETRY_DELAY
+    {
+        return Err(CredentialsUnavailable(format!(
+            "FirecREST has rejected the access token from {path:?}; replace it with a new one"
+        ))
+        .into());
     }
     if !last_read.expiration_warned
         && let Some(expires_at) = expires_at
@@ -475,9 +491,10 @@ check `--client-id` and the client secret in the environment variable `{}` of th
         self.invalidate_token(&token).await;
         let fresh = self.bearer_token().await?;
         // A token provided by the user stays the same until the user replaces it
-        if let TokenSource::AccessTokenFile { path, .. } = self.token_source.as_ref()
+        if let TokenSource::AccessTokenFile { path, last_read } = self.token_source.as_ref()
             && fresh == token
         {
+            last_read.borrow_mut().rejected_at = Some(Instant::now());
             let body = response.text().await.unwrap_or_default();
             return Err(CredentialsUnavailable(format!(
                 "FirecREST rejected the access token from {path:?} (HTTP status 401: {}); \
@@ -1235,6 +1252,22 @@ mod tests {
         let (read, expires_at) = read_token_file(&path).unwrap();
         assert_eq!(read, token);
         assert!(expires_at.is_some());
+    }
+
+    #[test]
+    fn rejected_token_is_not_used_until_replaced_or_delayed() {
+        let (_dir, path) = token_file("first");
+        let state = RefCell::new(TokenFileState::default());
+        assert_eq!(read_new_token_file(&path, &state).unwrap(), "first");
+
+        state.borrow_mut().rejected_at = Some(Instant::now());
+        assert!(read_new_token_file(&path, &state).is_err());
+
+        std::fs::write(&path, "second").unwrap();
+        assert_eq!(read_new_token_file(&path, &state).unwrap(), "second");
+
+        state.borrow_mut().rejected_at = Instant::now().checked_sub(REJECTED_TOKEN_RETRY_DELAY);
+        assert_eq!(read_new_token_file(&path, &state).unwrap(), "second");
     }
 
     #[test]
