@@ -815,7 +815,7 @@ async fn remove_queue(
     let remove_alloc_fut = {
         let queue_state = autoalloc.get_queue_mut(id);
 
-        let fut = match queue_state {
+        match queue_state {
             Some(state) => {
                 let has_running_allocations =
                     state.all_allocations().any(|alloc| alloc.is_running());
@@ -829,19 +829,34 @@ not be removed. Use `--force` if you want to remove the queue anyway"
                 prepare_queue_cleanup(state)
             }
             None => return Err(anyhow::anyhow!("Allocation queue not found")),
-        };
-
-        autoalloc.remove_queue(id);
-        fut
+        }
     };
 
+    // Allocations that could not be canceled only because of missing credentials
+    let mut not_canceled = Vec::new();
+    let mut credentials_error = None;
     for (result, allocation_id) in futures::future::join_all(remove_alloc_fut).await {
         match result {
             Ok(_) => log::info!("Allocation {allocation_id} was removed"),
+            Err(e) if is_credentials_unavailable(&e) => {
+                not_canceled.push(allocation_id);
+                credentials_error = Some(e);
+            }
             Err(e) => log::error!("Failed to remove allocation {allocation_id}: {e:?}"),
         }
     }
 
+    // Keep the queue, so that the user can provide new credentials and try it again.
+    // Otherwise the allocations would be left running without anything tracking them.
+    if let Some(error) = credentials_error {
+        return Err(anyhow::anyhow!(
+            "Allocation queue {id} was not removed, because these allocations could not be \
+canceled: {}. Provide valid credentials and try it again. Reason: {error:#}",
+            not_canceled.join(", ")
+        ));
+    }
+
+    autoalloc.remove_queue(id);
     events.on_allocation_queue_removed(id);
 
     Ok(())
@@ -1364,7 +1379,7 @@ mod tests {
     use crate::server::autoalloc::config::MAX_QUEUED_STATUS_ERROR_COUNT;
     use crate::server::autoalloc::process::{
         AutoallocSenders, QueryResponse, compute_submission_permit, do_periodic_update,
-        handle_message, perform_submits, refresh_queue_allocations,
+        handle_message, perform_submits, refresh_queue_allocations, remove_queue,
     };
     use crate::server::autoalloc::queue::{
         AllocationExternalStatus, AllocationStatusMap, AllocationSubmissionResult,
@@ -2281,6 +2296,58 @@ mod tests {
             *credentials_available.get_mut() = true;
             ctx.refresh_allocations(queue_id).await;
             assert!(ctx.get_allocations(queue_id)[0].is_active());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn keep_queue_when_allocations_cannot_be_canceled() {
+        run_test(async |mut ctx: TestCtx| {
+            let credentials_available = WrappedRcRefCell::wrap(false);
+            let available = credentials_available.clone();
+            let queue_id = ctx
+                .add_queue(
+                    Handler::create(
+                        WrappedRcRefCell::wrap(()),
+                        |_, _| async move {
+                            Ok(AllocationSubmissionResult::new(
+                                Ok("1".to_string()),
+                                PathBuf::default().into(),
+                            ))
+                        },
+                        |_, _| async move { Ok(Some(AllocationExternalStatus::Queued)) },
+                        move |_, _| {
+                            let available = *available.get();
+                            async move {
+                                if available {
+                                    Ok(())
+                                } else {
+                                    Err(CredentialsUnavailable("token expired".to_string()).into())
+                                }
+                            }
+                        },
+                    ),
+                    QueueBuilder::default().backlog(1),
+                )
+                .await;
+            let rq_id = ctx.default_rq_id();
+            ctx.create_simple_tasks(1, rq_id).await;
+            ctx.try_submit().await;
+
+            // Forcing the removal does not help, the allocation would be left behind
+            for force in [false, true] {
+                let error = remove_queue(&mut ctx.state, &ctx.senders.events, queue_id, force)
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("token expired"));
+                assert_eq!(ctx.get_allocations(queue_id).len(), 1);
+            }
+
+            *credentials_available.get_mut() = true;
+            remove_queue(&mut ctx.state, &ctx.senders.events, queue_id, false)
+                .await
+                .unwrap();
+            assert!(ctx.state.get_queue_mut(queue_id).is_none());
         })
         .await;
     }

@@ -653,7 +653,7 @@ def make_jwt(name: str, expires_in: Optional[float] = 3600) -> str:
     claims = {"sub": name}
     if expires_in is not None:
         claims["exp"] = int(time.time() + expires_in)
-    return f"{encode({'alg': 'RS256', 'typ': 'JWT'})}.{encode(claims)}.signature"
+    return f"{encode({'alg': 'RS256'})}.{encode(claims)}.signature"
 
 
 def write_token(path, token: str):
@@ -905,6 +905,28 @@ def test_firecrest_rejected_access_token_keeps_queue(hq_env: HqEnv, tmp_path):
         table = hq_env.command(["alloc", "list"], as_table=True)
         table.check_column_value("State", 0, "ACTIVE")
         wait_for_alloc(hq_env, "QUEUED", "1")
+
+
+def test_firecrest_remove_queue_without_access_token(hq_env: HqEnv, tmp_path):
+    token_file = tmp_path / "token"
+    token = make_jwt("user")
+    write_token(token_file, token)
+    with MockFirecrest() as mock:
+        mock.user_tokens.add(token)
+        start_server(hq_env)
+        prepare_tasks(hq_env)
+        add_queue(hq_env, mock, access_token_file=str(token_file))
+        wait_for_alloc(hq_env, "QUEUED", "1")
+
+        os.remove(token_file)
+        hq_env.command(["alloc", "remove", "1", "--force"], expect_fail="was not removed")
+        table = hq_env.command(["alloc", "list"], as_table=True)
+        assert len(table) == 1
+        assert mock.deleted_jobs == []
+
+        write_token(token_file, token)
+        hq_env.command(["alloc", "remove", "1", "--force"])
+        assert mock.deleted_jobs == ["1"]
 
 
 def test_firecrest_access_token_expiration_warning(hq_env: HqEnv, tmp_path):
