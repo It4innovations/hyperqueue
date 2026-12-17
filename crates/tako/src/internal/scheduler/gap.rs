@@ -306,7 +306,6 @@ fn exact_gap_by_enumeration(
     for rq in occupants {
         *groups.entry(*rq).or_default() += 1;
     }
-    let groups = groups;
     let size = groups.values().try_fold(1u32, |acc, count| {
         acc.checked_mul(*count + 1)
             .filter(|size| *size <= MAX_GAP_SUB_OCCUPANCIES)
