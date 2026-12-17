@@ -28,7 +28,8 @@ from bokeh.models import (
     Row,
 )
 from bokeh.palettes import d3
-from bokeh.plotting import Figure, figure
+from bokeh.plotting import figure
+from bokeh.plotting import figure as Figure
 from bokeh.resources import CDN
 from cluster.cluster import Cluster, Node, ProcessInfo
 from pandas import Timestamp
