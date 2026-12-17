@@ -1817,3 +1817,33 @@ fn test_drain_worker_not_prefilled_again() {
     );
     rt.sanity_check();
 }
+
+#[test]
+fn test_repro_fail_removes_unqueued_consumer() {
+    let mut rt = TestEnv::new();
+    let w = rt.new_worker_cpus(2);
+    // Job A: a0 -> a1, Job B: b0 -> b1; a1 and b1 share resource request and priority
+    // Task 0 uses a different resource request than the delivery task (as with variants)
+    let a0 = rt.new_task(&TaskBuilder::new().cpus(2));
+    let a1 = rt.new_task(&TaskBuilder::new().task_deps(&[a0]));
+    let b0 = rt.new_task(&TaskBuilder::new().cpus(2));
+    let b1 = rt.new_task(&TaskBuilder::new().task_deps(&[b0]));
+
+    // b0 finishes -> b1 becomes ready and is the only task in its queue bucket
+    rt.start_and_finish_task(b0, w);
+    // a0 runs and fails -> a1 (waiting, never queued) is removed as a consumer
+    rt.assign_task(a0, w);
+    let mut comm = TestComm::new();
+    on_task_update(
+        rt.core(),
+        &mut comm,
+        w,
+        smallvec![WorkerTaskUpdate::Failed {
+            task_id: a0,
+            info: TaskFailInfo::from_string("".to_string()),
+        }],
+    );
+    assert!(!rt.task_exists(a1));
+    assert!(rt.task_exists(b1));
+    rt.sanity_check();
+}
