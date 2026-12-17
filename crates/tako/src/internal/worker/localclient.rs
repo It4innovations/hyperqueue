@@ -1,5 +1,6 @@
 use crate::comm::{deserialize, serialize};
 use crate::internal::common::error::DsError;
+use crate::internal::transfer::transport::make_protocol_builder;
 use crate::internal::worker::localcomm::IntroMessage;
 use bstr::BStr;
 use bytes::Bytes;
@@ -27,8 +28,7 @@ impl LocalClientConnection {
     ) -> crate::Result<Self> {
         log::debug!("Creating local connection to: {}", path.display());
         let stream = UnixStream::connect(path).await?;
-        let mut stream =
-            crate::internal::worker::localcomm::make_protocol_builder().new_framed(stream);
+        let mut stream = make_protocol_builder().new_framed(stream);
         let data = serialize(&IntroMessage {
             token: token.into(),
             connection_type,

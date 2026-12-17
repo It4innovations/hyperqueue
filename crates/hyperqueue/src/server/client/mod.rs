@@ -523,7 +523,7 @@ fn reconstruct_historical_events(
     // In theory, if a worker disconnect event had the same timestamp as something else,
     // keep the worker disconnection after that after event
     for (id, worker) in state.get_workers() {
-        if let Some(ended) = worker.make_info(None).ended {
+        if let Some(ended) = worker.exit_info() {
             events.push(Event::at(
                 ended.ended_at,
                 EventPayload::WorkerLost(*id, ended.reason),
@@ -599,7 +599,7 @@ fn resolve_worker_selector(state_ref: &StateRef, selector: IdSelector) -> Vec<Wo
             .get()
             .get_workers()
             .iter()
-            .filter(|(_, worker)| worker.make_info(None).ended.is_none())
+            .filter(|(_, worker)| worker.is_running())
             .map(|(_, worker)| worker.worker_id())
             .collect(),
         IdSelector::LastN(n) => {
@@ -621,7 +621,7 @@ fn handle_worker_stop(
 
     for worker_id in resolve_worker_selector(state_ref, selector) {
         if let Some(worker) = state_ref.get().get_worker(worker_id) {
-            if worker.make_info(None).ended.is_some() {
+            if !worker.is_running() {
                 responses.push((worker_id, WorkerActionResponse::AlreadyStopped));
                 continue;
             }

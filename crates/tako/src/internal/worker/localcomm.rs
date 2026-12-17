@@ -1,7 +1,9 @@
+use crate::comm::deserialize;
+use crate::internal::transfer::transport::make_protocol_builder;
 use crate::internal::worker::localclient::LocalConnectionType;
 use crate::internal::worker::notifications::notify_local_connection_handler;
 use crate::internal::worker::state::WorkerStateRef;
-use crate::{MAX_FRAME_SIZE, Map, TaskId};
+use crate::{Map, TaskId};
 use bstr::{BStr, BString, ByteSlice, ByteVec};
 use futures::StreamExt;
 use rand::RngExt;
@@ -13,8 +15,6 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::spawn_local;
-use tokio_util::codec::LengthDelimitedCodec;
-use tokio_util::codec::length_delimited::Builder;
 
 pub(crate) enum Registration {
     Task { task_id: TaskId },
@@ -114,18 +114,12 @@ pub(crate) struct IntroMessage {
     pub connection_type: LocalConnectionType,
 }
 
-pub(crate) fn make_protocol_builder() -> Builder {
-    *LengthDelimitedCodec::builder()
-        .little_endian()
-        .max_frame_length(MAX_FRAME_SIZE)
-}
-
 #[allow(clippy::await_holding_refcell_ref)]
 async fn handle_connection(state_ref: WorkerStateRef, stream: UnixStream) -> crate::Result<()> {
     let (tx, mut rx) = make_protocol_builder().new_framed(stream).split();
     if let Some(data) = rx.next().await {
         let data = data?;
-        let message: IntroMessage = bincode::deserialize(&data)?;
+        let message: IntroMessage = deserialize(&data)?;
         let state = state_ref.get_mut();
         let lc_state = state.lc_state.borrow();
         let registration = lc_state
