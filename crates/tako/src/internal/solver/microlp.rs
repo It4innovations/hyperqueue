@@ -34,7 +34,7 @@ impl LpInnerSolver for MicrolpSolver {
         // Btw: This (artificially) bounds a number of scheduled tasks of a single request on a single worker
         // If a user wants to schedule on a single worker more than 10_000 tasks, probably they should
         // not use microlp in the first place.
-        self.0.add_integer_var(weight, (0, 10_000))
+        self.0.add_integer_var(weight, (0.0, 10_000.0))
     }
 
     #[inline]
@@ -52,7 +52,7 @@ impl LpInnerSolver for MicrolpSolver {
                 ConstraintType::Eq => ComparisonOp::Eq,
             },
             value,
-        )
+        );
     }
 
     fn solve(mut self, time_limit: Option<Duration>) -> Option<crate::internal::solver::Solution> {
