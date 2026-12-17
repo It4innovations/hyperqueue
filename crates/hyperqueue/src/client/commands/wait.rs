@@ -7,7 +7,6 @@ use crate::client::output::cli::{
     TASK_COLOR_ABORTED, TASK_COLOR_CANCELED, TASK_COLOR_FAILED, TASK_COLOR_FINISHED,
     TASK_COLOR_RUNNING, job_progress_bar,
 };
-use crate::client::status::is_terminated;
 use crate::common::utils::str::pluralize;
 use crate::server::event::payload::{EventPayload, TaskNotification};
 use crate::server::job::JobTaskCounters;
@@ -52,7 +51,7 @@ pub async fn wait_for_jobs(
 ) -> anyhow::Result<()> {
     let mut unfinished_jobs = Set::new();
     for job in jobs {
-        if !is_terminated(job) || (wait_for_close && job.is_open()) {
+        if !job.counters.is_terminated(job.n_tasks) || (wait_for_close && job.is_open()) {
             unfinished_jobs.insert(job.id);
         }
     }
@@ -101,7 +100,7 @@ pub async fn wait_for_jobs_with_progress(
     for job in jobs {
         n_tasks += job.n_tasks;
         counters = counters + job.counters;
-        if is_terminated(job) {
+        if job.counters.is_terminated(job.n_tasks) {
             completed_jobs += 1;
         }
         for job_task_id in &job.running_tasks {

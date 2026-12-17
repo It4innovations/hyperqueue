@@ -8,8 +8,40 @@ use crate::transfer::messages::{
 };
 use std::path::PathBuf;
 use tako::Map;
+use tako::gateway::{ResourceRequest, ResourceRequestEntry};
 use tako::program::StdioDef;
 use tako::{JobTaskId, TaskId};
+
+/// Writes the core of a resource request into `out`: `nodes: N` for a multi-node request,
+/// otherwise one `resource: policy` item per entry, separated by `separator`
+/// (sorted by resource name if `sorted` is set).
+pub fn write_resource_request_items(
+    out: &mut String,
+    rq: &ResourceRequest,
+    separator: &str,
+    sorted: bool,
+) {
+    use std::fmt::Write;
+    if rq.n_nodes > 0 {
+        write!(out, "nodes: {}", rq.n_nodes).unwrap();
+        return;
+    }
+    let mut write_items = |entries: &mut dyn Iterator<Item = &ResourceRequestEntry>| {
+        for (i, entry) in entries.enumerate() {
+            if i > 0 {
+                out.push_str(separator);
+            }
+            write!(out, "{}: {}", entry.resource, entry.policy).unwrap();
+        }
+    };
+    if sorted {
+        let mut entries: Vec<_> = rq.resources.iter().collect();
+        entries.sort_unstable_by_key(|x| &x.resource);
+        write_items(&mut entries.into_iter());
+    } else {
+        write_items(&mut rq.resources.iter());
+    }
+}
 
 pub struct ResolvedTaskPaths {
     pub cwd: PathBuf,

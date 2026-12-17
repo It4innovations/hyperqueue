@@ -8,7 +8,7 @@ use tako::{Map, Set, TaskId};
 use thin_vec::ThinVec;
 
 use crate::common::arraydef::IntArray;
-use crate::common::format::human_duration;
+use crate::common::format::human_std_duration;
 use crate::common::placeholders::{
     fill_placeholders_after_submit, fill_placeholders_log, normalize_path,
 };
@@ -283,10 +283,7 @@ fn log_submit_request(request: &SubmitRequest) {
                     .field("workdir", cwd)
                     .field("pin_mode", pin_mode)
                     .field("task_dir", task_dir)
-                    .field(
-                        "time_limit",
-                        &time_limit.map(|d| human_duration(chrono::Duration::from_std(d).unwrap())),
-                    )
+                    .field("time_limit", &time_limit.map(human_std_duration))
                     .field("priority", priority)
                     .field("crash_limit", crash_limit)
                     .finish(),

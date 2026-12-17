@@ -12,7 +12,7 @@ use crate::client::output::common::{
     JOB_SUMMARY_STATUS_ORDER, TaskToPathsMap, Verbosity, group_jobs_by_status,
 };
 use crate::client::output::outputs::{Output, OutputStream};
-use crate::client::status::{Status, job_status};
+use crate::client::status::job_status;
 use crate::common::arraydef::IntArray;
 use crate::server::autoalloc::Allocation;
 use crate::server::job::JobTaskInfo;
@@ -84,24 +84,14 @@ impl Output for Quiet {
         // TODO! How to deal with verbose here -> Is it wanted or not. Quite maybe shouldn't use it
         for task in jobs {
             let status = job_status(&task);
-            println!("{} {}", task.id, format_status(&status))
+            println!("{} {}", task.id, status.as_str())
         }
     }
     fn print_job_summary(&self, jobs: Vec<JobInfo>) {
         let statuses = group_jobs_by_status(&jobs);
         for status in &JOB_SUMMARY_STATUS_ORDER {
             let count = statuses.get(status).copied().unwrap_or_default();
-            let status = match status {
-                Status::Waiting => "WAITING",
-                Status::Running => "RUNNING",
-                Status::Finished => "FINISHED",
-                Status::Failed => "FAILED",
-                Status::Canceled => "CANCELED",
-                Status::Opened => "OPENED",
-                Status::Aborted => "ABORTED",
-            };
-
-            println!("{status} {count}");
+            println!("{} {count}", status.as_str());
         }
     }
     fn print_job_detail(&self, _jobs: Vec<JobDetail>, _worker_map: &WorkerMap, _server_uid: &str) {}
@@ -170,16 +160,4 @@ impl Output for Quiet {
     fn print_explanation(&self, _task_id: TaskId, _explanation: &TaskExplanation) {}
 
     fn finalize_output(&self) {}
-}
-
-fn format_status(status: &Status) -> &str {
-    match status {
-        Status::Waiting => "WAITING",
-        Status::Running => "RUNNING",
-        Status::Finished => "FINISHED",
-        Status::Failed => "FAILED",
-        Status::Canceled => "CANCELED",
-        Status::Opened => "OPENED",
-        Status::Aborted => "ABORTED",
-    }
 }

@@ -1,4 +1,4 @@
-use crate::common::format::human_duration;
+use crate::common::format::human_std_duration;
 use crate::dashboard::ui::styles::table_style_deselected;
 use crate::dashboard::ui::terminal::DashboardFrame;
 use crate::dashboard::ui::widgets::table::{StatefulTable, TableColumnHeaders};
@@ -60,7 +60,7 @@ fn create_rows(params: &QueueParameters) -> Vec<QueueParamsDataRow> {
         },
         QueueParamsDataRow {
             label: "Time Limit: ",
-            data: human_duration(chrono::Duration::from_std(params.timelimit).unwrap()),
+            data: human_std_duration(params.timelimit),
         },
         QueueParamsDataRow {
             label: "Worker Args: ",

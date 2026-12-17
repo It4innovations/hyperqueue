@@ -1,4 +1,4 @@
-use crate::client::output::json::format_datetime;
+use crate::client::output::json::{fill_worker_ids, format_datetime};
 
 use crate::server::event::Event;
 use crate::server::event::payload::EventPayload;
@@ -98,11 +98,7 @@ fn format_payload(event: EventPayload) -> serde_json::Value {
                 "instance": instance_id,
             });
             let map = event.as_object_mut().unwrap();
-            if workers.len() == 1 {
-                map.insert("worker".to_string(), json!(workers[0]));
-            } else {
-                map.insert("workers".to_string(), json!(workers));
-            }
+            fill_worker_ids(map, &workers);
             if resource_variant.as_num() > 0 {
                 map.insert("variant".to_string(), json!(resource_variant));
             }

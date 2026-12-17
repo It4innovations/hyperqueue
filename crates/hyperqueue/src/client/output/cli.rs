@@ -7,7 +7,7 @@ use crate::client::job::WorkerMap;
 use crate::client::output::outputs::{MAX_DISPLAYED_WORKERS, Output, OutputStream};
 use crate::client::status::{Status, get_task_status, job_status};
 use crate::common::env::is_hq_env;
-use crate::common::format::{human_duration, human_mem_amount, human_size};
+use crate::common::format::{human_duration, human_mem_amount, human_size, human_std_duration};
 use crate::common::manager::info::GetManagerInfo;
 use crate::server::autoalloc::{Allocation, AllocationState};
 use crate::server::job::{JobTaskCounters, JobTaskInfo, JobTaskState};
@@ -26,12 +26,13 @@ use std::borrow::Cow;
 
 use std::path::Path;
 
-use tako::program::StdioDef;
+use tako::program::{ProgramDefinition, StdioDef};
 use tako::resources::{ResourceDescriptor, ResourceDescriptorItem, ResourceDescriptorKind};
 
 use crate::client::output::Verbosity;
 use crate::client::output::common::{
     JOB_SUMMARY_STATUS_ORDER, TaskToPathsMap, group_jobs_by_status, resolve_task_paths,
+    write_resource_request_items,
 };
 use crate::client::output::json::format_datetime;
 use crate::common::arraydef::IntArray;
@@ -44,8 +45,7 @@ use colored::{Color as Colorization, ColoredString};
 use std::collections::BTreeSet;
 use std::fs::File;
 use tako::gateway::{
-    LostWorkerReason, ResourceRequest, ResourceRequestEntry, ResourceRequestVariants,
-    WorkerRuntimeInfo,
+    LostWorkerReason, ResourceRequest, ResourceRequestVariants, WorkerRuntimeInfo,
 };
 use tako::server::{TaskExplainItem, TaskExplanation};
 use tako::{Map, format_comma_delimited};
@@ -56,6 +56,7 @@ pub const TASK_COLOR_ABORTED: Colorization = Colorization::BrightRed;
 pub const TASK_COLOR_FINISHED: Colorization = Colorization::Green;
 pub const TASK_COLOR_RUNNING: Colorization = Colorization::Yellow;
 pub const TASK_COLOR_INVALID: Colorization = Colorization::BrightRed;
+pub const TASK_COLOR_WAITING: Colorization = Colorization::Cyan;
 
 const TERMINAL_WIDTH: usize = 80;
 const ERROR_TRUNCATE_LENGTH_LIST: usize = 16;
@@ -126,13 +127,7 @@ impl CliOutput {
 
                 rows.push(vec![
                     "Command".cell().bold(true),
-                    program
-                        .args
-                        .iter()
-                        .map(|x| textwrap::fill(&x.to_string(), TERMINAL_WIDTH))
-                        .collect::<Vec<String>>()
-                        .join("\n")
-                        .cell(),
+                    format_command(program).cell(),
                 ]);
                 rows.push(vec![
                     "Stdout".cell().bold(true),
@@ -142,17 +137,9 @@ impl CliOutput {
                     "Stderr".cell().bold(true),
                     stdio_to_str(&program.stderr).cell(),
                 ]);
-                let mut env_vars: Vec<(_, _)> =
-                    program.env.iter().filter(|(k, _)| !is_hq_env(k)).collect();
-                env_vars.sort_by_key(|item| item.0);
                 rows.push(vec![
                     "Environment".cell().bold(true),
-                    env_vars
-                        .into_iter()
-                        .map(|(k, v)| format!("{k}={v}"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                        .cell(),
+                    format_env(program).cell(),
                 ]);
 
                 rows.push(vec![
@@ -162,10 +149,7 @@ impl CliOutput {
 
                 rows.push(vec![
                     "Task time limit".cell().bold(true),
-                    time_limit
-                        .map(|duration| format_duration(duration).to_string())
-                        .unwrap_or_else(|| "None".to_string())
-                        .cell(),
+                    format_time_limit(*time_limit).cell(),
                 ]);
 
                 rows.push(vec!["Crash limit".cell().bold(true), crash_limit.cell()]);
@@ -807,35 +791,14 @@ impl Output for CliOutput {
                     pin_mode,
                     task_dir,
                 }) => {
-                    let mut env_vars: Vec<(_, _)> =
-                        program.env.iter().filter(|(k, _)| !is_hq_env(k)).collect();
-                    env_vars.sort_by_key(|item| item.0);
-
                     let rows: Vec<Vec<CellStruct>> = vec![
                         vec!["Task ID".cell().bold(true), task_id.cell()],
                         vec![
                             "State".cell().bold(true),
                             status_to_cell(&get_task_status(&task.state)),
                         ],
-                        vec![
-                            "Command".cell().bold(true),
-                            program
-                                .args
-                                .iter()
-                                .map(|x| textwrap::fill(&x.to_string(), TERMINAL_WIDTH))
-                                .collect::<Vec<String>>()
-                                .join("\n")
-                                .cell(),
-                        ],
-                        vec![
-                            "Environment".cell().bold(true),
-                            env_vars
-                                .into_iter()
-                                .map(|(k, v)| format!("{k}={v}"))
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                                .cell(),
-                        ],
+                        vec!["Command".cell().bold(true), format_command(program).cell()],
+                        vec!["Environment".cell().bold(true), format_env(program).cell()],
                         vec![
                             "Worker".cell().bold(true),
                             format_workers(task.state.get_workers(), worker_map).cell(),
@@ -862,11 +825,7 @@ impl Output for CliOutput {
                         vec!["Stderr".cell().bold(true), stderr.cell()],
                         vec![
                             "Time limit".cell().bold(true),
-                            task_desc
-                                .time_limit
-                                .map(|duration| format_duration(duration).to_string())
-                                .unwrap_or_else(|| "None".to_string())
-                                .cell(),
+                            format_time_limit(task_desc.time_limit).cell(),
                         ],
                         vec!["Resources".cell().bold(true), {
                             format_resource_variants(resource_rq).cell()
@@ -883,12 +842,7 @@ impl Output for CliOutput {
                         ],
                         vec![
                             "Dependencies".cell().bold(true),
-                            task_deps
-                                .iter()
-                                .map(|task_id| task_id.to_string())
-                                .collect::<Vec<_>>()
-                                .join(",")
-                                .cell(),
+                            format_comma_delimited(task_deps).cell(),
                         ],
                         vec![
                             "Error".cell().bold(true),
@@ -1014,8 +968,8 @@ impl Output for CliOutput {
     }
 
     fn print_allocations(&self, mut allocations: Vec<Allocation>) {
-        let format_time = |time: Option<AbsoluteTime>| match time {
-            Some(time) => format_systemtime(time).cell(),
+        let time_cell = |time: Option<AbsoluteTime>| match time {
+            Some(time) => format_time(time.into()).cell(),
             None => "".cell(),
         };
 
@@ -1023,15 +977,14 @@ impl Output for CliOutput {
         let rows: Vec<_> = allocations
             .into_iter()
             .map(|allocation| {
-                let times = allocation_times_from_alloc(&allocation);
                 vec![
                     allocation.id.cell(),
                     allocation_status_to_cell(&allocation.status),
                     allocation.working_dir.as_ref().display().cell(),
                     allocation.target_worker_count.cell(),
-                    format_time(Some(times.get_queued_at())),
-                    format_time(times.get_started_at()),
-                    format_time(times.get_finished_at()),
+                    time_cell(Some(allocation.queued_at)),
+                    time_cell(allocation.status.started_at()),
+                    time_cell(allocation.status.finished_at()),
                 ]
             })
             .collect();
@@ -1194,24 +1147,6 @@ impl Output for CliOutput {
     fn finalize_output(&self) {}
 }
 
-struct AllocationTimes {
-    queued_at: AbsoluteTime,
-    started_at: Option<AbsoluteTime>,
-    finished_at: Option<AbsoluteTime>,
-}
-
-impl AllocationTimes {
-    fn get_queued_at(&self) -> AbsoluteTime {
-        self.queued_at
-    }
-    fn get_started_at(&self) -> Option<AbsoluteTime> {
-        self.started_at
-    }
-    fn get_finished_at(&self) -> Option<AbsoluteTime> {
-        self.finished_at
-    }
-}
-
 fn stdio_to_str(stdio: &StdioDef) -> &str {
     match stdio {
         StdioDef::Null => "<None>",
@@ -1234,118 +1169,46 @@ fn allocation_status_to_cell(status: &AllocationState) -> CellStruct {
     }
 }
 
-fn allocation_times_from_alloc(allocation: &Allocation) -> AllocationTimes {
-    let mut started = None;
-    let mut finished = None;
-
-    match &allocation.status {
-        AllocationState::Queued { .. } => {}
-        AllocationState::Running { started_at, .. } => {
-            started = Some(started_at);
-        }
-        AllocationState::Finished {
-            started_at,
-            finished_at,
-            ..
-        } => {
-            started = Some(started_at);
-            finished = Some(finished_at);
-        }
-        AllocationState::FinishedUnexpectedly {
-            started_at,
-            finished_at,
-            ..
-        } => {
-            started = started_at.as_ref();
-            finished = Some(finished_at);
-        }
-    }
-    AllocationTimes {
-        queued_at: allocation.queued_at,
-        started_at: started.copied(),
-        finished_at: finished.copied(),
-    }
-}
-
 /// Jobs & Tasks
 fn job_status_to_cell(info: &JobInfo) -> String {
-    let row = |result: &mut String, string, value, color| {
-        if value > 0 {
-            let text = format!("{string} ({value})").color(color);
-            writeln!(result, "{text}").unwrap();
+    let counters = &info.counters;
+    let mut result = format!("{}\n", job_progress_bar(*counters, info.n_tasks, 40));
+    for (name, count, color) in [
+        ("RUNNING", counters.n_running_tasks, TASK_COLOR_RUNNING),
+        ("FAILED", counters.n_failed_tasks, TASK_COLOR_FAILED),
+        ("FINISHED", counters.n_finished_tasks, TASK_COLOR_FINISHED),
+        ("CANCELED", counters.n_canceled_tasks, TASK_COLOR_CANCELED),
+        (
+            "WAITING",
+            counters.n_waiting_tasks(info.n_tasks),
+            TASK_COLOR_WAITING,
+        ),
+        ("ABORTED", counters.n_aborted_tasks, TASK_COLOR_ABORTED),
+    ] {
+        if count > 0 {
+            writeln!(result, "{}", format!("{name} ({count})").color(color)).unwrap();
         }
-    };
-    let mut result = format!("{}\n", job_progress_bar(info.counters, info.n_tasks, 40));
-    row(
-        &mut result,
-        "RUNNING",
-        info.counters.n_running_tasks,
-        TASK_COLOR_RUNNING,
-    );
-    row(
-        &mut result,
-        "FAILED",
-        info.counters.n_failed_tasks,
-        TASK_COLOR_FAILED,
-    );
-    row(
-        &mut result,
-        "FINISHED",
-        info.counters.n_finished_tasks,
-        TASK_COLOR_FINISHED,
-    );
-    row(
-        &mut result,
-        "CANCELED",
-        info.counters.n_canceled_tasks,
-        TASK_COLOR_CANCELED,
-    );
-    row(
-        &mut result,
-        "WAITING",
-        info.counters.n_waiting_tasks(info.n_tasks),
-        colored::Color::Cyan,
-    );
-    row(
-        &mut result,
-        "ABORTED",
-        info.counters.n_aborted_tasks,
-        TASK_COLOR_ABORTED,
-    );
+    }
     result
 }
 
 pub fn worker_status(worker_info: &WorkerInfo) -> CellStruct {
-    match worker_info.ended.as_ref() {
-        None if worker_info.draining => "DRAINING".cell().foreground_color(Some(Color::Yellow)),
-        None => "RUNNING".cell().foreground_color(Some(Color::Green)),
-        Some(WorkerExitInfo {
-            reason: LostWorkerReason::ConnectionLost,
-            ..
-        }) => "CONNECTION LOST".cell().foreground_color(Some(Color::Red)),
-        Some(WorkerExitInfo {
-            reason: LostWorkerReason::HeartbeatLost,
-            ..
-        }) => "HEARTBEAT LOST".cell().foreground_color(Some(Color::Red)),
-        Some(WorkerExitInfo {
-            reason: LostWorkerReason::IdleTimeout,
-            ..
-        }) => "IDLE TIMEOUT".cell().foreground_color(Some(Color::Cyan)),
-        Some(WorkerExitInfo {
-            reason: LostWorkerReason::Stopped,
-            ..
-        }) => "STOPPED".cell().foreground_color(Some(Color::Magenta)),
-        Some(WorkerExitInfo {
-            reason: LostWorkerReason::TimeLimitReached,
-            ..
-        }) => "TIME LIMIT REACHED"
-            .cell()
-            .foreground_color(Some(Color::Cyan)),
-        Some(WorkerExitInfo {
-            reason: LostWorkerReason::Drained,
-            ..
-        }) => "DRAINED".cell().foreground_color(Some(Color::Magenta)),
-    }
+    let Some(WorkerExitInfo { reason, .. }) = worker_info.ended.as_ref() else {
+        return if worker_info.draining {
+            "DRAINING".cell().foreground_color(Some(Color::Yellow))
+        } else {
+            "RUNNING".cell().foreground_color(Some(Color::Green))
+        };
+    };
+    let (label, color) = match reason {
+        LostWorkerReason::ConnectionLost => ("CONNECTION LOST", Color::Red),
+        LostWorkerReason::HeartbeatLost => ("HEARTBEAT LOST", Color::Red),
+        LostWorkerReason::IdleTimeout => ("IDLE TIMEOUT", Color::Cyan),
+        LostWorkerReason::TimeLimitReached => ("TIME LIMIT REACHED", Color::Cyan),
+        LostWorkerReason::Stopped => ("STOPPED", Color::Magenta),
+        LostWorkerReason::Drained => ("DRAINED", Color::Magenta),
+    };
+    label.cell().foreground_color(Some(color))
 }
 
 pub fn job_progress_bar(counters: JobTaskCounters, n_tasks: JobTaskCount, width: usize) -> String {
@@ -1388,10 +1251,10 @@ pub fn print_job_output(
     task_paths: TaskToPathsMap,
 ) -> anyhow::Result<()> {
     let read_stream = |task_id: JobTaskId, output_stream: &OutputStream| {
-        let (_, stdout_path, stderr_path) = get_task_paths(&task_paths, task_id);
+        let paths = task_paths[&task_id].as_ref();
         let (opt_path, stream_name) = match output_stream {
-            OutputStream::Stdout => (stdout_path, "stdout"),
-            OutputStream::Stderr => (stderr_path, "stderr"),
+            OutputStream::Stdout => (paths.and_then(|p| stdio_file_path(&p.stdout)), "stdout"),
+            OutputStream::Stderr => (paths.and_then(|p| stdio_file_path(&p.stderr)), "stderr"),
         };
 
         if task_header {
@@ -1439,40 +1302,22 @@ fn session_to_cell(is_open: bool) -> CellStruct {
 }
 
 fn status_to_cell(status: &Status) -> CellStruct {
-    match status {
-        Status::Waiting => "WAITING".cell().foreground_color(Some(Color::Cyan)),
-        Status::Opened => "OPENED".cell().foreground_color(Some(Color::Cyan)),
-        Status::Finished => "FINISHED".cell().foreground_color(Some(Color::Green)),
-        Status::Failed => "FAILED".cell().foreground_color(Some(Color::Red)),
-        Status::Running => "RUNNING".cell().foreground_color(Some(Color::Yellow)),
-        Status::Canceled => "CANCELED".cell().foreground_color(Some(Color::Magenta)),
-        Status::Aborted => "ABORTED".cell().foreground_color(Some(Color::Blue)),
-    }
+    let color = match status {
+        Status::Waiting | Status::Opened => Color::Cyan,
+        Status::Finished => Color::Green,
+        Status::Failed => Color::Red,
+        Status::Running => Color::Yellow,
+        Status::Canceled => Color::Magenta,
+        Status::Aborted => Color::Blue,
+    };
+    status.as_str().cell().foreground_color(Some(color))
 }
 
 fn format_resource_request(rq: &ResourceRequest) -> String {
     let mut result = String::new();
-    if rq.n_nodes > 0 {
-        write!(result, "nodes: {}", rq.n_nodes).unwrap();
-    } else {
-        let mut first = true;
-        let mut entries: Vec<&ResourceRequestEntry> = rq.resources.iter().collect();
-        entries.sort_unstable_by_key(|x| &x.resource);
-
-        for grq in entries {
-            write!(
-                result,
-                "{}{}: {}",
-                if first { "" } else { "\n" },
-                grq.resource,
-                grq.policy
-            )
-            .unwrap();
-            first = false;
-        }
-        if !rq.weight.is_default() {
-            write!(result, "\n[weight: {}]", rq.weight.as_f32()).unwrap();
-        }
+    write_resource_request_items(&mut result, rq, "\n", true);
+    if rq.n_nodes == 0 && !rq.weight.is_default() {
+        write!(result, "\n[weight: {}]", rq.weight.as_f32()).unwrap();
     }
     result
 }
@@ -1583,24 +1428,36 @@ fn get_task_time(state: &JobTaskState) -> (Option<DateTime<Utc>>, Option<DateTim
     }
 }
 
-/// Returns Option(working directory, stdout, stderr)
-fn get_task_paths(
-    task_map: &TaskToPathsMap,
-    task_id: JobTaskId,
-) -> (Option<&str>, Option<&str>, Option<&str>) {
-    match task_map[&task_id] {
-        Some(ref paths) => (
-            Some(paths.cwd.to_str().unwrap()),
-            match &paths.stdout {
-                StdioDef::File { path, .. } => Some(path.to_str().unwrap()),
-                _ => None,
-            },
-            match &paths.stderr {
-                StdioDef::File { path, .. } => Some(path.to_str().unwrap()),
-                _ => None,
-            },
-        ),
-        None => (None, None, None),
+fn format_command(program: &ProgramDefinition) -> String {
+    program
+        .args
+        .iter()
+        .map(|x| textwrap::fill(&x.to_string(), TERMINAL_WIDTH))
+        .collect::<Vec<String>>()
+        .join("\n")
+}
+
+/// Environment variables set by the user (HQ variables are skipped), sorted by name.
+fn format_env(program: &ProgramDefinition) -> String {
+    let mut env_vars: Vec<(_, _)> = program.env.iter().filter(|(k, _)| !is_hq_env(k)).collect();
+    env_vars.sort_by_key(|item| item.0);
+    env_vars
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn format_time_limit(time_limit: Option<Duration>) -> String {
+    time_limit
+        .map(|duration| format_duration(duration).to_string())
+        .unwrap_or_else(|| "None".to_string())
+}
+
+fn stdio_file_path(stdio: &StdioDef) -> Option<&str> {
+    match stdio {
+        StdioDef::File { path, .. } => Some(path.to_str().unwrap()),
+        StdioDef::Null | StdioDef::Pipe => None,
     }
 }
 
@@ -1622,11 +1479,6 @@ fn format_task_duration(start: Option<DateTime<Utc>>, end: Option<DateTime<Utc>>
         (Some(start), Some(end)) => human_duration(end - start),
         _ => "".to_string(),
     }
-}
-
-fn format_systemtime(time: AbsoluteTime) -> impl Display {
-    let datetime: DateTime<Local> = time.inner().into();
-    datetime.format("%d.%m.%Y %H:%M:%S")
 }
 
 fn format_time(time: DateTime<Utc>) -> impl Display {
@@ -1757,13 +1609,13 @@ fn explanation_item_to_strings(
         } => (
             "time".color(colored::Color::Magenta),
             if let Some(time) = remaining_time {
-                human_duration(chrono::Duration::from_std(*time).unwrap())
+                human_std_duration(*time)
                     .to_string()
                     .color(colored::Color::Yellow)
             } else {
                 "unknown".color(colored::Color::Yellow)
             },
-            human_duration(chrono::Duration::from_std(*min_time).unwrap())
+            human_std_duration(*min_time)
                 .to_string()
                 .color(request_color),
         ),
