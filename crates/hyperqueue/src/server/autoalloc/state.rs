@@ -487,6 +487,25 @@ pub enum AllocationState {
     },
 }
 
+impl AllocationState {
+    pub fn started_at(&self) -> Option<AbsoluteTime> {
+        match self {
+            AllocationState::Queued { .. } => None,
+            AllocationState::Running { started_at, .. }
+            | AllocationState::Finished { started_at, .. } => Some(*started_at),
+            AllocationState::FinishedUnexpectedly { started_at, .. } => *started_at,
+        }
+    }
+
+    pub fn finished_at(&self) -> Option<AbsoluteTime> {
+        match self {
+            AllocationState::Queued { .. } | AllocationState::Running { .. } => None,
+            AllocationState::Finished { finished_at, .. }
+            | AllocationState::FinishedUnexpectedly { finished_at, .. } => Some(*finished_at),
+        }
+    }
+}
+
 // Rate limiter
 #[derive(Debug)]
 pub enum RateLimiterStatus {

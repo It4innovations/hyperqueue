@@ -19,6 +19,7 @@ use crate::client::job::WorkerMap;
 use crate::client::output::Verbosity;
 use crate::client::output::common::{TaskToPathsMap, group_jobs_by_status, resolve_task_paths};
 use crate::client::output::outputs::{Output, OutputStream};
+use crate::client::status::get_task_status;
 use crate::common::arraydef::IntArray;
 use crate::common::manager::info::{GetManagerInfo, ManagerType};
 use crate::server::autoalloc::{Allocation, AllocationState, QueueId};
@@ -29,7 +30,7 @@ use crate::transfer::messages::{
     ServerInfo, TaskDescription, TaskKind, TaskKindProgram, WaitForJobsResponse, WorkerInfo,
 };
 use tako::server::TaskExplanation;
-use tako::{JobId, JobTaskId};
+use tako::{JobId, JobTaskId, WorkerId};
 
 #[derive(Default)]
 pub struct JsonOutput {
@@ -359,15 +360,15 @@ fn format_task_description(task_desc: &TaskDescription, rqv: &ResourceRequestVar
 
 fn fill_task_started_data(dict: &mut Value, data: &StartedTaskData) {
     dict["started_at"] = format_datetime(data.start_date);
-    if data.worker_ids.len() == 1 {
-        dict["worker"] = data.worker_ids[0].as_num().into();
+    fill_worker_ids(dict.as_object_mut().unwrap(), &data.worker_ids);
+}
+
+/// Stores a single worker as `"worker": id`, several workers as `"workers": [ids]`.
+pub fn fill_worker_ids(map: &mut serde_json::Map<String, Value>, worker_ids: &[WorkerId]) {
+    if let [worker_id] = worker_ids {
+        map.insert("worker".to_string(), json!(worker_id));
     } else {
-        dict["workers"] = data
-            .worker_ids
-            .iter()
-            .map(|worker_id| worker_id.as_num().into())
-            .collect::<Vec<Value>>()
-            .into();
+        map.insert("workers".to_string(), json!(worker_ids));
     }
 }
 
@@ -419,14 +420,7 @@ fn format_tasks(tasks: &[(JobTaskId, JobTaskInfo)], map: TaskToPathsMap) -> Valu
     tasks
         .iter()
         .map(|(task_id, task)| {
-            let state = &match task.state {
-                JobTaskState::Waiting => "waiting",
-                JobTaskState::Running { .. } => "running",
-                JobTaskState::Finished { .. } => "finished",
-                JobTaskState::Failed { .. } => "failed",
-                JobTaskState::Canceled { .. } => "canceled",
-                JobTaskState::Aborted { .. } => "aborted",
-            };
+            let state = get_task_status(&task.state).as_lowercase_str();
             let mut data = json!({
                 "id": *task_id,
                 "state": state,
@@ -521,22 +515,12 @@ fn format_allocation(allocation: Allocation) -> serde_json::Value {
             }
         }
     };
-    let started_at = match status {
-        AllocationState::Running { started_at, .. }
-        | AllocationState::Finished { started_at, .. } => Some(started_at),
-        _ => None,
-    };
-    let ended_at = match status {
-        AllocationState::Finished { finished_at, .. } => Some(finished_at),
-        _ => None,
-    };
-
     json!({
         "id": id,
         "target_worker_count": target_worker_count,
         "queued_at": format_datetime(queued_at),
-        "started_at": started_at.map(format_datetime),
-        "ended_at": ended_at.map(format_datetime),
+        "started_at": status.started_at().map(format_datetime),
+        "ended_at": status.finished_at().map(format_datetime),
         "status": status_name,
         "workdir": working_dir
     })

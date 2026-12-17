@@ -15,6 +15,10 @@ pub fn human_duration(duration: chrono::Duration) -> String {
     .unwrap_or_else(|_| "Invalid duration".to_string())
 }
 
+pub fn human_std_duration(duration: std::time::Duration) -> String {
+    human_duration(chrono::Duration::from_std(duration).unwrap())
+}
+
 pub fn human_size(size: u64) -> String {
     if size < 2048 {
         format!("{size} B")

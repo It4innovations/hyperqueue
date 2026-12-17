@@ -7,7 +7,7 @@ use hyperqueue::client::commands::submit::command::{
 use hyperqueue::client::commands::submit::resource_rq_map_to_vec;
 use hyperqueue::client::output::resolve_task_paths;
 use hyperqueue::client::resources::parse_allocation_request;
-use hyperqueue::client::status::{Status, is_terminated};
+use hyperqueue::client::status::Status;
 use hyperqueue::common::arraydef::IntArray;
 use hyperqueue::common::utils::fs::get_current_dir;
 use hyperqueue::rpc_call;
@@ -312,7 +312,10 @@ pub fn wait_for_jobs_impl(
             .await
             .map_py_err()?;
 
-            let completed = response.jobs.iter().all(is_terminated);
+            let completed = response
+                .jobs
+                .iter()
+                .all(|job| job.counters.is_terminated(job.n_tasks));
 
             let status: HashMap<PyJobId, JobWaitStatus> = response
                 .jobs
@@ -323,7 +326,7 @@ pub fn wait_for_jobs_impl(
                         finished: counters.n_finished_tasks.into(),
                         failed: counters.n_failed_tasks.into(),
                         total: job.n_tasks.into(),
-                        completed: is_terminated(job),
+                        completed: job.counters.is_terminated(job.n_tasks),
                     };
                     (job.id.into(), status)
                 })
