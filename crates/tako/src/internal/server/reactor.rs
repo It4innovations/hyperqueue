@@ -156,7 +156,6 @@ pub(crate) fn on_remove_worker(
     }
 
     process_retracted(task_map, worker_map, comm, retracted);
-    //core.reset_stealing_tasks_on_worker(worker_id);
 
     log::debug!("Running tasks on lost worker {worker_id}: {running_tasks:?}");
 
@@ -257,7 +256,7 @@ pub(crate) fn on_task_update(
                 need_scheduling = true;
             }
             WorkerTaskUpdate::Running(msg) | WorkerTaskUpdate::RunningPrefilled(msg) => {
-                need_scheduling |= task_running(core, &mut *comm, worker_id, msg);
+                task_running(core, &mut *comm, worker_id, msg);
             }
             WorkerTaskUpdate::RejectRequest { task_id, rv_id } => {
                 need_scheduling |= task_reject(core, &mut *comm, worker_id, task_id, rv_id);
@@ -266,7 +265,7 @@ pub(crate) fn on_task_update(
                 resource_rq_id: rq_id,
                 rv_id,
             } => {
-                request_enabled(core, &mut *comm, worker_id, rq_id, rv_id);
+                request_enabled(core, worker_id, rq_id, rv_id);
                 need_scheduling = true;
             }
         }
@@ -399,7 +398,7 @@ fn task_running(
     comm: &mut impl Comm,
     worker_id: WorkerId,
     message: TaskRunningMsg,
-) -> bool {
+) {
     log::debug!("Set task={:?} to running state", message.task_id);
     let TaskRunningMsg {
         task_id,
@@ -417,9 +416,9 @@ fn task_running(
     } = core.split_mut();
     let simple_worker_list = &[worker_id];
     let Some(task) = task_map.find_task_mut(task_id) else {
-        return false;
+        return;
     };
-    let (worker_ids, need_scheduling) = match &task.state {
+    let worker_ids = match &task.state {
         TaskRuntimeState::Assigned {
             worker_id: w_id,
             rv_id: assigned_rv_id,
@@ -427,7 +426,7 @@ fn task_running(
             assert_eq!(*w_id, worker_id);
             assert_eq!(*assigned_rv_id, rv_id);
             task.state = TaskRuntimeState::Running { worker_id, rv_id };
-            (simple_worker_list.as_slice(), false)
+            simple_worker_list.as_slice()
         }
         TaskRuntimeState::Prefilled { worker_id: w_id } => {
             assert_eq!(*w_id, worker_id);
@@ -439,7 +438,7 @@ fn task_running(
             task_queues
                 .get_mut(task.resource_rq_id)
                 .remove(task.id, task.priority());
-            (simple_worker_list.as_slice(), false)
+            simple_worker_list.as_slice()
         }
         TaskRuntimeState::Retracting { worker_id: w_id } => {
             assert_eq!(*w_id, worker_id);
@@ -471,7 +470,7 @@ fn task_running(
             worker_map
                 .get_worker_mut(worker_id)
                 .insert_sn_task(task_id, rqv.get(rv_id));
-            (simple_worker_list.as_slice(), false)
+            simple_worker_list.as_slice()
         }
         TaskRuntimeState::RunningMultiNode(ws) => {
             // We have received that multi node task is started,
@@ -484,7 +483,7 @@ fn task_running(
             worker_map
                 .get_worker_mut(worker_id)
                 .set_mn_task_started(task_id);
-            (ws.as_slice(), false)
+            ws.as_slice()
         }
         TaskRuntimeState::Running { .. }
         | TaskRuntimeState::Waiting { .. }
@@ -494,7 +493,6 @@ fn task_running(
     };
     comm.client()
         .on_task_started(task_id, task.instance_id, worker_ids, rv_id, context);
-    need_scheduling
 }
 
 fn reset_mn_task_workers(worker_map: &mut WorkerMap, workers: &[WorkerId], task_id: TaskId) {
@@ -589,7 +587,6 @@ fn task_reject(
 
 fn request_enabled(
     core: &mut Core,
-    _comm: &mut impl Comm,
     worker_id: WorkerId,
     resource_rq_id: ResourceRqId,
     resource_rq_variant: ResourceVariantId,

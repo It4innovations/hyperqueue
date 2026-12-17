@@ -67,7 +67,6 @@ pub(crate) fn run_scheduling_inner(
         SchedulerResult::Done
     };
     let mapping = create_task_mapping(core, solution);
-    //mapping.dump();
     mapping.send_messages(core, comm);
     need_more_compute
 }

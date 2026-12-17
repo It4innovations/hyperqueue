@@ -1,10 +1,6 @@
-#![allow(unused)]
-
 use std::ops::{Deref, DerefMut};
-use std::time::Duration;
 
-use pyo3::types::{PyFloat, PyInt};
-use pyo3::{Borrowed, Bound, FromPyObject, PyAny, PyErr, PyResult};
+use pyo3::{Borrowed, FromPyObject, PyAny, PyErr, PyResult};
 use pythonize::depythonize;
 use serde::de::DeserializeOwned;
 

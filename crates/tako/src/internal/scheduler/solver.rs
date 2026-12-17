@@ -1217,10 +1217,10 @@ fn create_mn_var(
     solver.add_bool_variable(weight)
 }
 
-/// How many tasks of `rqv` fit into a worker's gap allowance for some blocker.
 /// Worker, blocker request and resource: one shared gap allowance.
 type SharedGapKey = (WorkerId, ResourceRqId, ResourceId);
 
+/// How many tasks of `rqv` fit into a worker's gap allowance for some blocker.
 fn gap_count(gap_resources: &WorkerResources, rqv: &ResourceRequestVariants) -> u32 {
     if rqv.is_multi_node() {
         return 0;

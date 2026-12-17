@@ -276,8 +276,7 @@ pub async fn client_rpc_loop<
                     }
                     FromClientMessage::Cancel(msg) => {
                         let response =
-                            handle_job_cancel(&state_ref, senders, &msg.selector, &msg.reason)
-                                .await;
+                            handle_job_cancel(&state_ref, senders, &msg.selector, &msg.reason);
                         if !response.is_error() {
                             senders.events.flush_journal().await;
                         };
@@ -311,7 +310,7 @@ pub async fn client_rpc_loop<
                         response
                     }
                     FromClientMessage::CloseJob(msg) => {
-                        let response = handle_job_close(&state_ref, senders, &msg.selector).await;
+                        let response = handle_job_close(&state_ref, senders, &msg.selector);
                         if !response.is_error() {
                             senders.events.flush_journal().await;
                         };
@@ -335,20 +334,6 @@ pub async fn client_rpc_loop<
                         handle_task_explain(&state_ref, senders, request)
                     }
                     FromClientMessage::ServerDebugDump(path) => handle_server_dump(senders, &path),
-                    /*FromClientMessage::GetResourceRqId(rqvs) => {
-                        ToClientMessage::ResourceRqIdResponse(
-                            rqvs.into_iter()
-                                .map(|rqv| {
-                                    let (rq_id, new) =
-                                        senders.server_control.get_or_create_resource_rq_id(&rqv);
-                                    if new {
-                                        state_ref.get_mut().register_resource_rq(rq_id, rqv);
-                                    }
-                                    rq_id
-                                })
-                                .collect(),
-                        )
-                    }*/
                 };
                 if let Err(error) = tx.send(response).await {
                     log::error!("Cannot reply to client: {error:?}");
@@ -751,7 +736,7 @@ fn compute_job_info(
     ToClientMessage::JobInfoResponse(JobInfoResponse { jobs })
 }
 
-async fn handle_job_cancel(
+fn handle_job_cancel(
     state_ref: &StateRef,
     senders: &Senders,
     selector: &IdSelector,
@@ -771,13 +756,13 @@ async fn handle_job_cancel(
 
     let mut responses: Vec<(JobId, CancelJobResponse)> = Vec::new();
     for job_id in job_ids {
-        let response = cancel_job(state_ref, senders, job_id, reason).await;
+        let response = cancel_job(state_ref, senders, job_id, reason);
         responses.push((job_id, response));
     }
     ToClientMessage::CancelJobResponse(responses)
 }
 
-async fn handle_job_close(
+fn handle_job_close(
     state_ref: &StateRef,
     senders: &Senders,
     selector: &IdSelector,
@@ -815,7 +800,7 @@ async fn handle_job_close(
     ToClientMessage::CloseJobResponse(responses)
 }
 
-async fn cancel_job(
+fn cancel_job(
     state_ref: &StateRef,
     senders: &Senders,
     job_id: JobId,
@@ -833,9 +818,7 @@ async fn cancel_job(
             tasks
         }
     };
-    if !task_ids.is_empty() {
-        senders.server_control.cancel_tasks(&task_ids);
-    }
+    senders.server_control.cancel_tasks(&task_ids);
     let mut state = state_ref.get_mut();
     if let Some(job) = state.get_job_mut(job_id) {
         let already_finished = job.n_tasks() - task_ids.len() as JobTaskCount;
