@@ -15,6 +15,34 @@ pub enum Status {
     Opened,
 }
 
+impl Status {
+    /// Upper-case name used in human-readable outputs.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Status::Waiting => "WAITING",
+            Status::Running => "RUNNING",
+            Status::Finished => "FINISHED",
+            Status::Failed => "FAILED",
+            Status::Canceled => "CANCELED",
+            Status::Aborted => "ABORTED",
+            Status::Opened => "OPENED",
+        }
+    }
+
+    /// Lower-case name used in JSON output.
+    pub fn as_lowercase_str(&self) -> &'static str {
+        match self {
+            Status::Waiting => "waiting",
+            Status::Running => "running",
+            Status::Finished => "finished",
+            Status::Failed => "failed",
+            Status::Canceled => "canceled",
+            Status::Aborted => "aborted",
+            Status::Opened => "opened",
+        }
+    }
+}
+
 pub fn job_status(info: &JobInfo) -> Status {
     let has_waiting = info.counters.n_waiting_tasks(info.n_tasks) > 0;
 
@@ -36,10 +64,6 @@ pub fn job_status(info: &JobInfo) -> Status {
             Status::Finished
         }
     }
-}
-
-pub fn is_terminated(info: &JobInfo) -> bool {
-    info.counters.n_running_tasks == 0 && info.counters.n_waiting_tasks(info.n_tasks) == 0
 }
 
 #[inline]

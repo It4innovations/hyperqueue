@@ -7,7 +7,6 @@ pub(crate) mod ids;
 pub(crate) mod index;
 mod priority;
 pub mod resources;
-pub(crate) mod rpc;
 pub(crate) mod stablemap;
 pub(crate) mod taskgroup;
 pub(crate) mod utils;

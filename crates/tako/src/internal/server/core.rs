@@ -29,7 +29,6 @@ pub(crate) struct CoreSplitMut<'a> {
 }
 
 pub(crate) struct CoreSplit<'a> {
-    #[allow(dead_code)] // To make it symmetric with CoreSplitMut, will be used later
     pub task_map: &'a TaskMap,
     pub worker_map: &'a WorkerMap,
     pub request_map: &'a ResourceRqMap,

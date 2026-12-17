@@ -16,6 +16,7 @@ use crate::common::serverdir::ServerDir;
 use crate::server::event::Event;
 use crate::server::job::{Job, JobTaskState};
 use crate::server::state::{State, StateRef};
+use crate::server::worker::Worker;
 use crate::transfer::connection::accept_client;
 use crate::transfer::messages::{
     CancelJobResponse, CloseJobResponse, FromClientMessage, IdSelector, JobDetail,
@@ -276,8 +277,7 @@ pub async fn client_rpc_loop<
                     }
                     FromClientMessage::Cancel(msg) => {
                         let response =
-                            handle_job_cancel(&state_ref, senders, &msg.selector, &msg.reason)
-                                .await;
+                            handle_job_cancel(&state_ref, senders, &msg.selector, &msg.reason);
                         if !response.is_error() {
                             senders.events.flush_journal().await;
                         };
@@ -311,7 +311,7 @@ pub async fn client_rpc_loop<
                         response
                     }
                     FromClientMessage::CloseJob(msg) => {
-                        let response = handle_job_close(&state_ref, senders, &msg.selector).await;
+                        let response = handle_job_close(&state_ref, senders, &msg.selector);
                         if !response.is_error() {
                             senders.events.flush_journal().await;
                         };
@@ -335,20 +335,6 @@ pub async fn client_rpc_loop<
                         handle_task_explain(&state_ref, senders, request)
                     }
                     FromClientMessage::ServerDebugDump(path) => handle_server_dump(senders, &path),
-                    /*FromClientMessage::GetResourceRqId(rqvs) => {
-                        ToClientMessage::ResourceRqIdResponse(
-                            rqvs.into_iter()
-                                .map(|rqv| {
-                                    let (rq_id, new) =
-                                        senders.server_control.get_or_create_resource_rq_id(&rqv);
-                                    if new {
-                                        state_ref.get_mut().register_resource_rq(rq_id, rqv);
-                                    }
-                                    rq_id
-                                })
-                                .collect(),
-                        )
-                    }*/
                 };
                 if let Err(error) = tx.send(response).await {
                     log::error!("Cannot reply to client: {error:?}");
@@ -538,7 +524,7 @@ fn reconstruct_historical_events(
     // In theory, if a worker disconnect event had the same timestamp as something else,
     // keep the worker disconnection after that after event
     for (id, worker) in state.get_workers() {
-        if let Some(ended) = worker.make_info(None).ended {
+        if let Some(ended) = worker.exit_info() {
             events.push(Event::at(
                 ended.ended_at,
                 EventPayload::WorkerLost(*id, ended.reason),
@@ -607,23 +593,32 @@ pub(crate) async fn prune_journal(
     }
 }
 
-fn resolve_worker_selector(state_ref: &StateRef, selector: IdSelector) -> Vec<WorkerId> {
+/// Resolves a worker selector. `IdSelector::All` selects only workers that pass `all_filter`.
+fn select_worker_ids(
+    state: &State,
+    selector: &IdSelector,
+    all_filter: impl Fn(&Worker) -> bool,
+) -> Vec<WorkerId> {
     match selector {
         IdSelector::Specific(array) => array.iter().map(|id| id.into()).collect(),
-        IdSelector::All => state_ref
-            .get()
+        IdSelector::All => state
             .get_workers()
-            .iter()
-            .filter(|(_, worker)| worker.make_info(None).ended.is_none())
-            .map(|(_, worker)| worker.worker_id())
+            .values()
+            .filter(|worker| all_filter(worker))
+            .map(|worker| worker.worker_id())
             .collect(),
         IdSelector::LastN(n) => {
-            let mut ids: Vec<_> = state_ref.get().get_workers().keys().copied().collect();
+            let mut ids: Vec<_> = state.get_workers().keys().copied().collect();
             ids.sort_by_key(|&k| std::cmp::Reverse(k));
-            ids.truncate(n as usize);
+            ids.truncate(*n as usize);
             ids
         }
     }
+}
+
+/// Selects running workers for `IdSelector::All`.
+fn resolve_worker_selector(state_ref: &StateRef, selector: IdSelector) -> Vec<WorkerId> {
+    select_worker_ids(&state_ref.get(), &selector, Worker::is_running)
 }
 
 fn handle_worker_stop(
@@ -636,7 +631,7 @@ fn handle_worker_stop(
 
     for worker_id in resolve_worker_selector(state_ref, selector) {
         if let Some(worker) = state_ref.get().get_worker(worker_id) {
-            if worker.make_info(None).ended.is_some() {
+            if !worker.is_running() {
                 responses.push((worker_id, WorkerActionResponse::AlreadyStopped));
                 continue;
             }
@@ -718,8 +713,21 @@ fn compute_job_detail(
 }
 
 fn get_job_ids(state: &State, selector: &IdSelector) -> Vec<JobId> {
-    match &selector {
-        IdSelector::All => state.jobs().map(|job| job.job_id).collect(),
+    select_job_ids(state, selector, |_| true)
+}
+
+/// Resolves a job selector. `IdSelector::All` selects only jobs that pass `all_filter`.
+fn select_job_ids(
+    state: &State,
+    selector: &IdSelector,
+    all_filter: impl Fn(&Job) -> bool,
+) -> Vec<JobId> {
+    match selector {
+        IdSelector::All => state
+            .jobs()
+            .filter(|job| all_filter(job))
+            .map(|job| job.job_id)
+            .collect(),
         IdSelector::LastN(n) => state.last_n_ids(*n).collect(),
         IdSelector::Specific(array) => array.iter().map(|id| id.into()).collect(),
     }
@@ -732,66 +740,38 @@ fn compute_job_info(
 ) -> ToClientMessage {
     let state = state_ref.get();
 
-    let jobs: Vec<_> = match selector {
-        IdSelector::All => state
-            .jobs()
-            .map(|j| j.make_job_info(include_running_tasks))
-            .collect(),
-        IdSelector::LastN(n) => state
-            .last_n_ids(*n)
-            .filter_map(|id| state.get_job(id))
-            .map(|j| j.make_job_info(include_running_tasks))
-            .collect(),
-        IdSelector::Specific(array) => array
-            .iter()
-            .filter_map(|id| state.get_job(JobId::new(id)))
-            .map(|j| j.make_job_info(include_running_tasks))
-            .collect(),
-    };
+    let jobs: Vec<_> = get_job_ids(&state, selector)
+        .into_iter()
+        .filter_map(|id| state.get_job(id))
+        .map(|j| j.make_job_info(include_running_tasks))
+        .collect();
     ToClientMessage::JobInfoResponse(JobInfoResponse { jobs })
 }
 
-async fn handle_job_cancel(
+fn handle_job_cancel(
     state_ref: &StateRef,
     senders: &Senders,
     selector: &IdSelector,
     reason: &Option<String>,
 ) -> ToClientMessage {
-    let job_ids: Vec<JobId> = match selector {
-        IdSelector::All => state_ref
-            .get()
-            .jobs()
-            .map(|job| job.make_job_info(false))
-            .filter(|job_info| matches!(job_status(job_info), Status::Waiting | Status::Running))
-            .map(|job_info| job_info.id)
-            .collect(),
-        IdSelector::LastN(n) => state_ref.get().last_n_ids(*n).collect(),
-        IdSelector::Specific(array) => array.iter().map(|id| id.into()).collect(),
-    };
+    // `All` selects jobs with waiting or running tasks
+    let job_ids = select_job_ids(&state_ref.get(), selector, |job| !job.has_no_active_tasks());
 
     let mut responses: Vec<(JobId, CancelJobResponse)> = Vec::new();
     for job_id in job_ids {
-        let response = cancel_job(state_ref, senders, job_id, reason).await;
+        let response = cancel_job(state_ref, senders, job_id, reason);
         responses.push((job_id, response));
     }
     ToClientMessage::CancelJobResponse(responses)
 }
 
-async fn handle_job_close(
+fn handle_job_close(
     state_ref: &StateRef,
     senders: &Senders,
     selector: &IdSelector,
 ) -> ToClientMessage {
     let mut state = state_ref.get_mut();
-    let job_ids: Vec<JobId> = match selector {
-        IdSelector::All => state
-            .jobs()
-            .filter(|job| job.is_open())
-            .map(|job| job.job_id)
-            .collect(),
-        IdSelector::LastN(n) => state.last_n_ids(*n).collect(),
-        IdSelector::Specific(array) => array.iter().map(|id| id.into()).collect(),
-    };
+    let job_ids = select_job_ids(&state, selector, Job::is_open);
 
     let now = Utc::now();
     let responses: Vec<(JobId, CloseJobResponse)> = job_ids
@@ -815,7 +795,7 @@ async fn handle_job_close(
     ToClientMessage::CloseJobResponse(responses)
 }
 
-async fn cancel_job(
+fn cancel_job(
     state_ref: &StateRef,
     senders: &Senders,
     job_id: JobId,
@@ -833,9 +813,7 @@ async fn cancel_job(
             tasks
         }
     };
-    if !task_ids.is_empty() {
-        senders.server_control.cancel_tasks(&task_ids);
-    }
+    senders.server_control.cancel_tasks(&task_ids);
     let mut state = state_ref.get_mut();
     if let Some(job) = state.get_job_mut(job_id) {
         let already_finished = job.n_tasks() - task_ids.len() as JobTaskCount;
@@ -924,16 +902,7 @@ fn handle_worker_info(
 ) -> ToClientMessage {
     let state = state_ref.get();
 
-    let worker_ids: Vec<WorkerId> = match selector {
-        IdSelector::Specific(array) => array.iter().map(|id| id.into()).collect(),
-        IdSelector::All => state.get_workers().keys().copied().collect(),
-        IdSelector::LastN(n) => {
-            let mut ids: Vec<_> = state.get_workers().keys().copied().collect();
-            ids.sort_by_key(|&k| std::cmp::Reverse(k));
-            ids.truncate(n as usize);
-            ids
-        }
-    };
+    let worker_ids = select_worker_ids(&state, &selector, |_| true);
 
     let mut responses: Vec<(WorkerId, Option<WorkerInfo>)> = Vec::new();
     for worker_id in worker_ids {

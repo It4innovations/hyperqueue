@@ -1,5 +1,6 @@
 use crate::client::commands::duration_doc;
-use crate::common::format::human_duration;
+use crate::client::output::write_resource_request_items;
+use crate::common::format::{human_duration, human_std_duration};
 use crate::common::utils::time::parse_hms_or_human_time;
 use crate::server::autoalloc::AllocationId;
 use crate::server::event::journal::JournalReader;
@@ -826,26 +827,9 @@ Plotly.newPlot('countsChart', countsData, {{barmode: 'group'}});
 fn resource_rq_to_string(rq: &ResourceRequest) -> String {
     use std::fmt::Write;
     let mut out = String::new();
-    if rq.n_nodes > 0 {
-        write!(out, "nodes: {}", rq.n_nodes).unwrap();
-    } else {
-        let mut first = true;
-        for entry in &rq.resources {
-            if !first {
-                out.push_str(", ");
-            } else {
-                first = false;
-            }
-            write!(out, "{}: {}", entry.resource, entry.policy).unwrap();
-        }
-    }
+    write_resource_request_items(&mut out, rq, ", ", false);
     if !rq.min_time.is_zero() {
-        write!(
-            out,
-            ", min_time: {}",
-            human_duration(Duration::from_std(rq.min_time).unwrap())
-        )
-        .unwrap();
+        write!(out, ", min_time: {}", human_std_duration(rq.min_time)).unwrap();
     }
     out
 }

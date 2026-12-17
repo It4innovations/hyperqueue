@@ -1,4 +1,4 @@
-use crate::common::format::human_duration;
+use crate::common::format::human_std_duration;
 use crate::dashboard::data::timelines::job_timeline::DashboardJobInfo;
 use crate::dashboard::ui::styles::table_style_deselected;
 use crate::dashboard::ui::terminal::DashboardFrame;
@@ -95,7 +95,7 @@ fn create_rows(info: &DashboardJobInfo) -> Vec<JobInfoDataRow> {
         if let Some(time_limit) = task_desc.time_limit {
             rows.push(JobInfoDataRow {
                 label: "Foo",
-                data: human_duration(chrono::Duration::from_std(time_limit).unwrap()).into(),
+                data: human_std_duration(time_limit).into(),
             });
         }
     }

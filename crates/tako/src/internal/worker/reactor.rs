@@ -234,7 +234,6 @@ async fn handle_task_future(
     let mut state = state_ref.get_mut();
     let rtask = state.remove_running_task(task_id).unwrap();
     let resource_rq_id = rtask.task.resource_rq_id;
-    state.running_tasks.remove(&task_id);
     state.lc_state.borrow_mut().unregister_token(&token);
     let mut task_updates = TaskUpdates::new();
     match result {

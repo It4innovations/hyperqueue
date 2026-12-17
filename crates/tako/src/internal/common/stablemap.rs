@@ -86,7 +86,7 @@ where
     }
 
     #[inline]
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn get<Q>(&self, key: &Q) -> &V
     where
         K: Borrow<Q>,

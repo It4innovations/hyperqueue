@@ -92,16 +92,20 @@ impl Worker {
         matches!(self.state, WorkerState::Online(_))
     }
 
+    pub fn exit_info(&self) -> Option<&WorkerExitInfo> {
+        match &self.state {
+            WorkerState::Online(_) => None,
+            Offline { exit_info, .. } => Some(exit_info),
+        }
+    }
+
     pub fn make_info(&self, runtime_info: Option<WorkerRuntimeInfo>) -> WorkerInfo {
         WorkerInfo {
             runtime_info,
             id: self.worker_id,
             configuration: self.configuration.clone(),
             started: self.started_at(),
-            ended: match &self.state {
-                WorkerState::Online(_) => None,
-                Offline { exit_info, .. } => Some(exit_info.clone()),
-            },
+            ended: self.exit_info().cloned(),
             last_task_started: self.last_task_started.clone(),
             draining: self.is_running() && self.drain.is_some(),
         }

@@ -1,4 +1,4 @@
-use crate::common::format::human_duration;
+use crate::common::format::human_std_duration;
 use crate::dashboard::data::timelines::job_timeline::{DashboardTaskState, TaskInfo};
 
 use crate::dashboard::ui::terminal::DashboardFrame;
@@ -164,7 +164,7 @@ fn create_rows(mut rows: Vec<(JobTaskId, &TaskInfo)>, current_time: SystemTime) 
                 task_id: *task_id,
                 worker_id: task_info.worker_id,
                 task_state: task_info.get_task_state_at(current_time).unwrap(),
-                run_time: human_duration(chrono::Duration::from_std(run_time).unwrap()),
+                run_time: human_std_duration(run_time),
                 start_time: start_time.format("%d.%m. %H:%M:%S").to_string(),
                 end_time,
             }
