@@ -417,10 +417,11 @@ fn test_worker_lost_with_mn_task_root() {
     let t1 = rt.new_task(&TaskBuilder::new().n_nodes(3));
 
     rt.start_task_mn(t1, &[ws[3], ws[1], ws[0]]);
+    rt.report_mn_task_started(t1);
     let mut comm = TestComm::new();
     on_remove_worker(rt.core(), &mut comm, ws[3], LostWorkerReason::HeartbeatLost);
     rt.sanity_check();
-    assert_eq!(comm.client.take_lost_workers().len(), 1);
+    assert_eq!(comm.client.take_lost_workers(), vec![(ws[3], vec![t1])]);
     assert!(matches!(
         comm.take_broadcasts(1)[0],
         ToWorkerMessage::LostWorker(w) if w == ws[3]
@@ -428,6 +429,33 @@ fn test_worker_lost_with_mn_task_root() {
     comm.check_need_scheduling();
     comm.emptiness_check();
     assert!(rt.task(t1).is_waiting());
+    assert_eq!(rt.task(t1).crash_counter, 1);
+}
+
+#[test]
+fn test_worker_lost_with_mn_task_root_before_start() {
+    let mut rt = TestEnv::new();
+    let ws = rt.new_workers_cpus(&[1, 1, 1, 1]);
+    let t1 = rt.new_task(&TaskBuilder::new().n_nodes(3));
+
+    // The root is lost before it reports that the task has started,
+    // so the task must not be reported as running on the lost worker
+    rt.start_task_mn(t1, &[ws[3], ws[1], ws[0]]);
+    let mut comm = TestComm::new();
+    on_remove_worker(rt.core(), &mut comm, ws[3], LostWorkerReason::HeartbeatLost);
+    rt.sanity_check();
+    assert_eq!(comm.client.take_lost_workers(), vec![(ws[3], vec![])]);
+    assert!(matches!(
+        comm.take_broadcasts(1)[0],
+        ToWorkerMessage::LostWorker(w) if w == ws[3]
+    ));
+    comm.check_need_scheduling();
+    comm.emptiness_check();
+    assert!(rt.task(t1).is_waiting());
+    assert_eq!(rt.task(t1).crash_counter, 0);
+    for w in &ws[..3] {
+        assert!(!rt.core().get_worker(*w).has_mn_task());
+    }
 }
 
 #[test]

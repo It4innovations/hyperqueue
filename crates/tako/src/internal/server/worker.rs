@@ -27,14 +27,26 @@ bitflags::bitflags! {
 }
 
 #[derive(Debug)]
+pub enum MnRole {
+    // HQ starts the task (e.g. "mpirun") on the root node.
+    // `started` is set when the root worker reports that the task has started.
+    Root { started: bool },
+    // The task is assigned to this worker on a logical level and no other task
+    // is running. However, no work is done by HQ on this node.
+    NonRoot,
+}
+
+impl MnRole {
+    #[inline]
+    pub fn is_root(&self) -> bool {
+        matches!(self, MnRole::Root { .. })
+    }
+}
+
+#[derive(Debug)]
 pub struct MultiNodeTaskAssignment {
     pub task_id: TaskId,
-
-    // If false, then task is assigned to this worker on a logical level and no other task
-    // is running. However, no work is done by HQ on this node.
-    // For example for MPI application, HQ starts "mpirun" on a root node and HQ
-    // does no other action other nodes expect ensuring that nothing else is running there.
-    pub is_root: bool,
+    pub role: MnRole,
 }
 
 #[derive(Debug)]
@@ -139,7 +151,25 @@ impl Worker {
 
     pub fn set_mn_task(&mut self, task_id: TaskId, is_root: bool) {
         assert!(self.is_free());
-        self.assignment = WorkerAssignment::Mn(MultiNodeTaskAssignment { task_id, is_root });
+        let role = if is_root {
+            MnRole::Root { started: false }
+        } else {
+            MnRole::NonRoot
+        };
+        self.assignment = WorkerAssignment::Mn(MultiNodeTaskAssignment { task_id, role });
+    }
+
+    pub fn set_mn_task_started(&mut self, task_id: TaskId) {
+        match &mut self.assignment {
+            WorkerAssignment::Mn(MultiNodeTaskAssignment {
+                task_id: t,
+                role: MnRole::Root { started },
+            }) => {
+                assert_eq!(*t, task_id);
+                *started = true;
+            }
+            _ => panic!("Worker is not a root of a multi-node task"),
+        }
     }
 
     pub fn has_mn_task(&self) -> bool {
@@ -170,7 +200,7 @@ impl Worker {
                 }
             }
             WorkerAssignment::Mn(a) => WorkerRuntimeInfo::MultiNodeTask {
-                main_node: a.is_root,
+                main_node: a.role.is_root(),
             },
         }
     }
@@ -396,7 +426,8 @@ impl Worker {
                 }),
                 WorkerAssignment::Mn(a) => json! ({
                     "task_id": a.task_id,
-                    "is_root": a.is_root,
+                    "is_root": a.role.is_root(),
+                    "started": matches!(a.role, MnRole::Root { started: true }),
                 })
             },
             "flags": self.flags.bits(),
