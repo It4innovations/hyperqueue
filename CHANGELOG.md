@@ -40,6 +40,8 @@
 * Fixes invalid counters when journal restores job with multiple submits
 * Fixed server crash when restoring a journal containing a task that failed before it started
 * Fixed server crash when a lost worker held prefilled tasks together with a task of a higher priority
+* Fixed server crash (assertion in `TaskQueue::remove`) when a failed task canceled a dependent task
+  that was still waiting for its dependencies
 * Fixed starting workers in multi-node Slurm allocations:
     * With `--worker-start-cmd`, `srun` ran only the start command, so the worker and `--worker-stop-cmd` ran once,
       on the node running the batch script, instead of on every node.
