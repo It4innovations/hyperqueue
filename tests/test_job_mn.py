@@ -1,9 +1,11 @@
+import os
+import signal
 import time
 
 import pytest
 
 from .conftest import HqEnv
-from .utils import wait_for_job_state
+from .utils import wait_for_job_state, wait_for_worker_state
 from .utils.job import default_task_output
 
 
@@ -143,3 +145,31 @@ def test_submit_mn_complex_hostname(hq_env: HqEnv):
         hosts = f.read().rstrip().split("\n")
         assert sorted(hosts[:2]) == ["cn690", "cn710"]
         assert sorted(hosts[2:4]) == ["cn690.karolina.it4i.cz", "cn710.karolina.it4i.cz"]
+
+
+@pytest.mark.parametrize("paused_worker", (1, 2))
+def test_worker_lost_mn_task_before_start(hq_env: HqEnv, paused_worker: int):
+    """
+    A worker of a multi-node task is lost (heartbeat timeout) before the task is reported
+    as running. When it is the root worker, the server used to crash in Job::set_waiting_state.
+    """
+    hq_env.start_server()
+    workers = hq_env.start_workers(2, cpus=1, args=["--heartbeat=500ms"])
+
+    # Freeze the worker: the connection stays open, but no heartbeats or messages are sent
+    os.killpg(os.getpgid(workers[paused_worker - 1].pid), signal.SIGSTOP)
+
+    hq_env.command(["submit", "--nodes=2", "--", "bash", "-c", "sleep 1"])
+
+    # Heartbeat is lost after 2x the heartbeat interval; the server must survive it.
+    # Release builds abort on panic; debug builds unwind and the panic is swallowed by
+    # the worker's connection task, so check the server log as well.
+    time.sleep(2)
+    hq_env.check_running_processes()
+    with open(hq_env.work_path / "server.out") as f:
+        assert "panicked" not in f.read()
+    wait_for_worker_state(hq_env, paused_worker, "HEARTBEAT LOST")
+    hq_env.kill_process(f"worker{paused_worker}", signal=signal.SIGKILL)
+
+    hq_env.start_worker(cpus=1)
+    wait_for_job_state(hq_env, 1, "FINISHED")

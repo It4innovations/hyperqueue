@@ -223,6 +223,18 @@ impl TestEnv {
         on_task_update(&mut self.core, &mut comm, worker_id, smallvec![up]);
     }
 
+    /// Simulates the root worker reporting that a multi-node task has started
+    pub fn report_mn_task_started(&mut self, task_id: TaskId) {
+        let root = self.core.get_task(task_id).mn_placement().unwrap()[0];
+        let mut comm = TestComm::default();
+        let up = WorkerTaskUpdate::Running(TaskRunningMsg {
+            task_id,
+            rv_id: ResourceVariantId::new(0),
+            context: Default::default(),
+        });
+        on_task_update(&mut self.core, &mut comm, root, smallvec![up]);
+    }
+
     pub fn start_task_mn(&mut self, task_id: TaskId, workers: &[WorkerId]) {
         for (idx, worker_id) in workers.iter().enumerate() {
             let worker = self.core.get_worker_mut(*worker_id);

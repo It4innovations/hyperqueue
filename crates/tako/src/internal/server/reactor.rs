@@ -12,7 +12,7 @@ use crate::internal::server::core::{Core, CoreSplitMut};
 use crate::internal::server::task::ComputeTasksBuilder;
 use crate::internal::server::task::{Task, TaskRuntimeState};
 use crate::internal::server::taskmap::TaskMap;
-use crate::internal::server::worker::{Worker, WorkerAssignment};
+use crate::internal::server::worker::{MnRole, Worker, WorkerAssignment};
 use crate::internal::server::workermap::WorkerMap;
 use crate::resources::ResourceRqMap;
 use crate::{ResourceVariantId, TaskId, WorkerId};
@@ -118,7 +118,11 @@ pub(crate) fn on_remove_worker(
                             worker.reset_mn_task();
                         }
                         task.state = TaskRuntimeState::Waiting { unfinished_deps: 0 };
-                        running_tasks.push(mn.task_id);
+                        // Like an assigned single-node task, a multi-node task whose start
+                        // was not reported by the root yet is not reported as running.
+                        if matches!(mn.role, MnRole::Root { started: true }) {
+                            running_tasks.push(mn.task_id);
+                        }
                         task.increment_instance_id();
                         task_queues.add_ready_task(task, &mut retracted);
                     } else {
@@ -477,6 +481,9 @@ fn task_running(
             // we already have this task in running state
             // So we do nothing here
             assert_eq!(ws[0], worker_id);
+            worker_map
+                .get_worker_mut(worker_id)
+                .set_mn_task_started(task_id);
             (ws.as_slice(), false)
         }
         TaskRuntimeState::Running { .. }

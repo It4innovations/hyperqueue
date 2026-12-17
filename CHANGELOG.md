@@ -42,6 +42,7 @@
 * Fixed server crash when a lost worker held prefilled tasks together with a task of a higher priority
 * Fixed server crash (assertion in `TaskQueue::remove`) when a failed task canceled a dependent task
   that was still waiting for its dependencies
+* Fixed server crash when the root worker of a multi-node task was lost before the task started.
 * Fixed starting workers in multi-node Slurm allocations:
     * With `--worker-start-cmd`, `srun` ran only the start command, so the worker and `--worker-stop-cmd` ran once,
       on the node running the batch script, instead of on every node.
