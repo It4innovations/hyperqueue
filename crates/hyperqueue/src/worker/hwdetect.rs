@@ -238,7 +238,7 @@ fn read_nvidia_linux_gpu_count() -> anyhow::Result<usize> {
 
 /// Try to get total memory on the current node.
 fn read_linux_memory() -> anyhow::Result<u64> {
-    let mut sys = sysinfo::System::new();
+    let mut sys = sysinfo::System::new()?;
     sys.refresh_memory();
     Ok(sys.total_memory())
 }

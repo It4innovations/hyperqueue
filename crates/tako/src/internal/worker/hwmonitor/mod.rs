@@ -14,16 +14,16 @@ pub(crate) struct HwSampler {
 }
 
 impl HwSampler {
-    pub fn init(gpu_families: Set<GpuFamily>) -> Self {
+    pub fn init(gpu_families: Set<GpuFamily>) -> Result<Self, sysinfo::Error> {
         let system = System::new_with_specifics(
-            RefreshKind::nothing().with_cpu(CpuRefreshKind::nothing().with_cpu_usage()),
-        );
-        let networks = Networks::new_with_refreshed_list();
-        Self {
+            RefreshKind::nothing().with_cpu(CpuRefreshKind::nothing().with_usage()),
+        )?;
+        let networks = Networks::new_with_refreshed_list()?;
+        Ok(Self {
             system,
             networks,
             gpu_families,
-        }
+        })
     }
 
     pub fn fetch_hw_state(&mut self) -> WorkerHwState {
@@ -31,7 +31,7 @@ impl HwSampler {
         self.system.refresh_memory();
         self.networks.refresh(false);
 
-        let cpu_usage: Vec<f32> = self.system.cpus().iter().map(|c| c.cpu_usage()).collect();
+        let cpu_usage: Vec<f32> = self.system.cpus().iter().map(|c| c.usage()).collect();
         let rx_bytes: u64 = self.networks.values().map(|d| d.total_received()).sum();
         let tx_bytes: u64 = self.networks.values().map(|d| d.total_transmitted()).sum();
         let rx_packets: u64 = self

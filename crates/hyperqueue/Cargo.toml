@@ -36,7 +36,7 @@ itertools = { workspace = true }
 
 humantime = "2"
 clap_complete = "4"
-cli-table = { version = "0.5", default-features = false }
+cli-table = { version = "0.6", default-features = false }
 dirs = "7"
 nom = "7"
 nom-supreme = { version = "0.8" }
@@ -47,7 +47,7 @@ chumsky = "0.9"
 toml = "1.0"
 signal-hook = "0.4"
 core_affinity = "0.8"
-lru = "0.18"
+lru = "0.19"
 open = "5"
 shlex = { version = "2.0" }
 
@@ -61,9 +61,9 @@ tako = { path = "../tako", default-features = false }
 
 # Optional dependencies
 jemallocator = { version = "0.5", optional = true }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "multipart", "form", "query"], optional = true }
 form_urlencoded = { version = "1", optional = true }
-base64 = { version = "0.22", optional = true }
+base64 = { version = "0.23", optional = true }
 which = "8"
 
 [dev-dependencies]

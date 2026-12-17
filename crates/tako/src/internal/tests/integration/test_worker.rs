@@ -29,7 +29,10 @@ async fn test_hw_monitoring() {
             .cpu_per_core_percent_usage
             .clone();
 
-        assert_eq!(sysinfo::System::new_all().cpus().len(), usage.len());
+        assert_eq!(
+            sysinfo::System::new_all().unwrap().cpus().len(),
+            usage.len()
+        );
 
         for pct in usage {
             assert!(pct >= 0.0);
